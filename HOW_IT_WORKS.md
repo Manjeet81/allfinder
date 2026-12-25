@@ -153,7 +153,7 @@ in the tree, not just at the apex.
   Windows, where massdns/puredns do not build.
 
 Resolver lists come from `--resolvers` / trickest's list (downloaded by
-`allfinder update`) or a built-in default set. Actively discovered names
+`all_finder upgrade`) or a built-in default set. Actively discovered names
 (brute force, permutation) are **re-validated against trusted resolvers** so a
 poisoned public resolver cannot inject a false positive.
 
@@ -168,7 +168,7 @@ the tool prints an authorization notice and honours `--qps` and `--max-time`.
   (`--brute small|medium|large|custom:<path>`), resolves in chunks, keeps only
   names that answer and are not wildcard-only. A compact wordlist ships with
   the package so `--brute small` works offline; larger assetnote/SecLists tiers
-  are fetched by `allfinder update`.
+  are fetched by `all_finder upgrade`.
 - **Permutation engine** — tokenises the labels of names that already resolve
   (`api-dev` → `api`, `dev`; `web01` → `web`, `01`), then builds variants:
   `word-sub`, `sub-word`, `word.sub`, number increments and zero-padding, and
@@ -222,7 +222,7 @@ new names (except what the probe's own responses reveal).
   otherwise, so probing works with no external tools.
 - **Subdomain takeover** — for every name with a CNAME, matches the CNAME
   against a fingerprint database (can-i-take-over-xyz, downloaded by
-  `allfinder update`, plus a built-in set) and fetches the page to confirm the
+  `all_finder upgrade`, plus a built-in set) and fetches the page to confirm the
   service's "unclaimed" marker. Dangling CNAMEs (CNAME present but the name does
   not resolve) are flagged too. Confirmed takeovers are called out in the
   terminal.

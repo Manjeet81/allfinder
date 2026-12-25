@@ -87,9 +87,9 @@ Ok "allfinder installed"
 # 5. (optional) download data files ---------------------------------------
 if ($WithData) {
     Step "Downloading resolvers / wordlists / takeover fingerprints"
-    $out = & $py -m allfinder update 2>&1
+    $out = & $py -m allfinder upgrade 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "      [warn] some data files could not be downloaded (you can run 'allfinder update' later):" -ForegroundColor Yellow
+        Write-Host "      [warn] some data files could not be downloaded (you can run 'all_finder upgrade' later):" -ForegroundColor Yellow
         Write-Host $out
     } else { Ok "data files ready" }
 }

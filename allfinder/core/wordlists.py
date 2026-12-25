@@ -1,6 +1,6 @@
 """Data files: resolvers, wordlist tiers and takeover fingerprints in ``~/.allfinder/data``.
 
-``allfinder update`` downloads/refreshes them; ``doctor`` reports their state.
+``all_finder upgrade`` downloads/refreshes them; ``doctor`` reports their state.
 A small built-in wordlist ships with the package so ``--brute small`` works
 offline.
 """

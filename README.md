@@ -100,11 +100,15 @@ pipx install .                                   # run inside the allfinder fold
 Then, on any OS:
 
 ```bash
-allfinder doctor          # which binaries / API keys / data files are present
-all_finder update         # pull latest code from GitHub + refresh data files (`allfinder update` works too)
-all_finder update --check # check GitHub for new commits without modifying anything
-all_finder update --tools # also run scripts/install_tools.* for optional binaries
-allfinder config init     # create ~/.allfinder/config.yaml for API keys
+allfinder doctor            # which binaries / API keys / data files are present
+all_finder update           # update app/code only from GitHub (`allfinder update` works too)
+all_finder update --check   # check GitHub for new commits without modifying anything
+all_finder upgrade          # upgrade wordlists (.txt), resolvers & takeover fingerprints
+all_finder upgrade --large  # also download the large (~9M) wordlist
+all_finder upgrade --tools  # also run scripts/install_tools.* for optional binaries
+all_finder remove --dry-run # preview full uninstall before deleting anything
+all_finder remove           # permanently uninstall allfinder (prompts for confirmation)
+allfinder config init       # create ~/.allfinder/config.yaml for API keys
 ```
 
 **New here?** The step-by-step **[SETUP.md](SETUP.md)** covers everything after

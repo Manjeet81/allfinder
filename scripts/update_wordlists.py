@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone downloader for resolvers / wordlists / takeover fingerprints.
 
-Equivalent to ``allfinder update``; handy in CI or cron without installing
+Equivalent to ``all_finder upgrade``; handy in CI or cron without installing
 the console script.  Run with ``-I`` is not required (it only writes data).
 """
 

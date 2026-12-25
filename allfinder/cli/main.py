@@ -545,7 +545,7 @@ def doctor(
     console.print()
     console.print(f"  data folder   {cfg.data_dir / 'data'}")
     console.print("                resolvers + wordlists + takeover list live here")
-    console.print("                fill it with:  [bold]allfinder update[/bold]")
+    console.print("                fill it with:  [bold]all_finder upgrade[/bold]")
     console.print()
     sep = "\\" if binaries.IS_WINDOWS else "/"
     console.print(
@@ -601,7 +601,7 @@ def doctor(
             console.print(f"    {tick} {name}")
         if data_missing:
             console.print()
-            console.print("  [dim]download the missing ones:[/dim]  [bold]allfinder update[/bold]")
+            console.print("  [dim]download the missing ones:[/dim]  [bold]all_finder upgrade[/bold]")
 
     # ---- next step --------------------------------------------------------
     console.print()
@@ -717,85 +717,10 @@ def config_set(
     typer.echo(f"{p}: {key.strip()} = {shown}")
 
 
-# --------------------------------------------------------------------------- update
+# --------------------------------------------------------------------------- update / upgrade
 
 
-@app.command()
-def update(
-    config_path: Annotated[Path | None, typer.Option("--config")] = None,
-    do_self: Annotated[
-        bool,
-        typer.Option(
-            "--self/--no-self",
-            help="Check GitHub and update allfinder code + dependencies.",
-        ),
-    ] = True,
-    do_data: Annotated[
-        bool,
-        typer.Option(
-            "--data/--no-data",
-            help="Refresh resolvers, wordlists, and takeover fingerprints.",
-        ),
-    ] = True,
-    do_tools: Annotated[
-        bool,
-        typer.Option(
-            "--tools",
-            help="Also run external-tool installer script (scripts/install_tools.*).",
-        ),
-    ] = False,
-    check_only: Annotated[
-        bool,
-        typer.Option(
-            "--check",
-            help="Check GitHub and data freshness without making changes.",
-        ),
-    ] = False,
-    force: Annotated[
-        bool,
-        typer.Option("--force", help="Force reinstall/re-download even if up to date."),
-    ] = False,
-    large: Annotated[
-        bool,
-        typer.Option("--large", help="Also download the large (~9M) wordlist."),
-    ] = False,
-    branch: Annotated[
-        str | None,
-        typer.Option("--branch", help="GitHub branch to check/pull (default: tracked or main)."),
-    ] = None,
-    repo: Annotated[
-        str | None,
-        typer.Option("--repo", help="HTTPS GitHub repository URL override."),
-    ] = None,
-) -> None:
-    """Update allfinder from GitHub, refresh data files, and optionally update tools."""
-    from allfinder.core.updater import run_update
-
-    if not (do_self or do_data or do_tools):
-        _fail("nothing selected: enable at least one of --self, --data, or --tools", 2)
-
-    cfg = _load_config(config_path)
-    keys = KeyRing(cfg.keys)
-    console = Console(stderr=True, highlight=False)
-    try:
-        code, results = asyncio.run(
-            run_update(
-                cfg,
-                do_self=do_self,
-                do_data=do_data,
-                do_tools=do_tools,
-                repo_url=repo,
-                branch=branch,
-                check_only=check_only,
-                force=force,
-                include_large=large,
-                redact=keys.redact,
-                console=console,
-            )
-        )
-    except ValueError as exc:
-        _fail(str(exc), 2)
-
+def _print_update_results(console: Console, results: list[Any]) -> None:
     styles = {
         "updated": "[green]updated[/green]",
         "up_to_date": "[green]up to date[/green]",
@@ -811,6 +736,192 @@ def update(
         if r.commits:
             for line in r.commits:
                 console.print(f"         [dim]{line}[/dim]")
+
+
+@app.command()
+def update(
+    config_path: Annotated[Path | None, typer.Option("--config")] = None,
+    check_only: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Check GitHub for new commits without modifying anything.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Force reinstall even if already up to date."),
+    ] = False,
+    branch: Annotated[
+        str | None,
+        typer.Option("--branch", help="GitHub branch to check/pull (default: tracked or main)."),
+    ] = None,
+    repo: Annotated[
+        str | None,
+        typer.Option("--repo", help="HTTPS GitHub repository URL override."),
+    ] = None,
+) -> None:
+    """Update the allfinder app/code itself from GitHub (use 'upgrade' for wordlists/data)."""
+    from allfinder.core.updater import run_update
+
+    cfg = _load_config(config_path)
+    keys = KeyRing(cfg.keys)
+    console = Console(stderr=True, highlight=False)
+    try:
+        code, results = asyncio.run(
+            run_update(
+                cfg,
+                do_self=True,
+                do_data=False,
+                do_tools=False,
+                repo_url=repo,
+                branch=branch,
+                check_only=check_only,
+                force=force,
+                redact=keys.redact,
+                console=console,
+            )
+        )
+    except ValueError as exc:
+        _fail(str(exc), 2)
+    _print_update_results(console, results)
+    raise typer.Exit(code)
+
+
+@app.command()
+def upgrade(
+    config_path: Annotated[Path | None, typer.Option("--config")] = None,
+    check_only: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Check which wordlists/resolvers/fingerprints are missing or stale.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-download data files even if they are fresh."),
+    ] = False,
+    large: Annotated[
+        bool,
+        typer.Option("--large", help="Also download the large (~9M) wordlist."),
+    ] = False,
+    tools: Annotated[
+        bool,
+        typer.Option(
+            "--tools",
+            help="Also run external-tool installer script (scripts/install_tools.*).",
+        ),
+    ] = False,
+    tools_only: Annotated[
+        bool,
+        typer.Option(
+            "--tools-only",
+            help="Run only external-tool installer script (skip wordlists/resolvers).",
+        ),
+    ] = False,
+) -> None:
+    """Upgrade wordlists (.txt), resolvers, takeover fingerprints, and optional external tools."""
+    from allfinder.core.updater import run_update
+
+    cfg = _load_config(config_path)
+    console = Console(stderr=True, highlight=False)
+    do_data = not tools_only
+    do_tools = tools or tools_only
+    code, results = asyncio.run(
+        run_update(
+            cfg,
+            do_self=False,
+            do_data=do_data,
+            do_tools=do_tools,
+            check_only=check_only,
+            force=force,
+            include_large=large,
+            console=console,
+        )
+    )
+    _print_update_results(console, results)
+    raise typer.Exit(code)
+
+
+# --------------------------------------------------------------------------- remove
+
+
+@app.command()
+def remove(
+    config_path: Annotated[Path | None, typer.Option("--config")] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("-y", "--yes", help="Skip confirmation prompt (non-interactive removal)."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Show what would be removed without deleting anything."),
+    ] = False,
+    keep_data: Annotated[
+        bool,
+        typer.Option("--keep-data", help="Keep ~/.allfinder (config, API keys, history DB)."),
+    ] = False,
+    keep_repo: Annotated[
+        bool,
+        typer.Option("--keep-repo", help="Keep the cloned allfinder source folder."),
+    ] = False,
+    with_out: Annotated[
+        bool,
+        typer.Option("--with-out", help="Also delete ./out in the current working directory."),
+    ] = False,
+) -> None:
+    """Completely uninstall and remove allfinder from this computer and terminal."""
+    from allfinder.core.uninstaller import execute_removal, plan_removal
+
+    cfg = _load_config(config_path)
+    console = Console(stderr=True, highlight=False)
+    items = plan_removal(
+        cfg,
+        keep_data=keep_data,
+        keep_repo=keep_repo,
+        with_out=with_out,
+    )
+    if not items:
+        console.print("  nothing to remove.")
+        return
+
+    console.print()
+    console.print("  [bold]The following allfinder items will be removed:[/bold]")
+    for item in items:
+        suffix = "  [dim](after exit)[/dim]" if item.requires_deferred else ""
+        console.print(f"    • {item.label}{suffix}")
+    console.print(
+        "  [dim]Note: shared external tools (subfinder, amass, httpx, nuclei, etc.) are NOT removed.[/dim]"
+    )
+    console.print()
+
+    if dry_run:
+        console.print("  [cyan]dry run:[/cyan] no files or packages were removed.")
+        return
+
+    if not yes:
+        if not sys.stdin.isatty():
+            _fail("refusing to remove without confirmation in non-interactive mode (pass --yes)")
+        confirmed = typer.confirm("Proceed with permanently removing allfinder?", default=False)
+        if not confirmed:
+            console.print("  cancelled.")
+            return
+
+    code, results = asyncio.run(execute_removal(items))
+    styles = {
+        "removed": "[green]removed[/green]",
+        "scheduled": "[cyan]scheduled[/cyan]",
+        "skipped": "[yellow]skipped[/yellow]",
+        "failed": "[red]failed[/red]",
+    }
+    console.print()
+    for r in results:
+        console.print(f"  {styles.get(r.status, r.status):<18} {r.label} — {r.message}")
+    if any(r.status == "scheduled" for r in results):
+        console.print(
+            "\n  [dim]Open a new terminal after this command exits to complete removal.[/dim]"
+        )
     raise typer.Exit(code)
 
 

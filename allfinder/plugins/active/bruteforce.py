@@ -32,7 +32,7 @@ class BruteForce(Plugin):
             return
         path = wordlist_for_tier(ctx.config, tier)
         if path is None:
-            raise SkipPlugin(f"wordlist for --brute {tier} not found (run: allfinder update)")
+            raise SkipPlugin(f"wordlist for --brute {tier} not found (run: all_finder upgrade)")
         from allfinder.core.dns.massresolve import resolve_hosts
 
         ctx.log.info("brute force %s under %s with %s", tier, target.root, path.name)

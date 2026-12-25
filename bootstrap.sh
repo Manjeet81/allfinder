@@ -82,10 +82,10 @@ ok "allfinder installed"
 # 5. optional data download ------------------------------------------------
 if [ "$WITH_DATA" = 1 ]; then
   step "Downloading resolvers / wordlists / takeover fingerprints"
-  if out="$("$PY" -m allfinder update 2>&1)"; then
+  if out="$("$PY" -m allfinder upgrade 2>&1)"; then
     ok "data files ready"
   else
-    printf "      ${Y}[warn] some data files could not be downloaded (run 'allfinder update' later):${N}\n%s\n" "$out"
+    printf "      ${Y}[warn] some data files could not be downloaded (run 'all_finder upgrade' later):${N}\n%s\n" "$out"
   fi
 fi
 

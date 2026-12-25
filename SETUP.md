@@ -33,7 +33,8 @@ Throughout this guide, `allfinder …` means whichever of the above you chose.
 
 ```bash
 allfinder doctor          # shows what is installed, what keys you have, what is missing
-allfinder update          # downloads resolvers, wordlists and takeover fingerprints
+all_finder upgrade        # downloads resolvers, wordlists and takeover fingerprints
+all_finder update         # updates the allfinder app/code itself from GitHub
 allfinder config init     # creates the config file for your API keys
 ```
 
@@ -182,7 +183,7 @@ show "yes".
 
 ## Step 4 — resolvers and wordlists
 
-`allfinder update` (from Step 1) downloads:
+`all_finder upgrade` (from Step 1) downloads:
 
 - **resolvers** — a vetted list of public DNS resolvers used for mass
   resolution (refreshed from the trickest list).
@@ -194,7 +195,7 @@ show "yes".
 To also fetch the big ~9M wordlist (optional, large download):
 
 ```bash
-allfinder update --force --large      # or: python scripts/update_wordlists.py --large
+all_finder upgrade --force --large  # or: python scripts/update_wordlists.py --large
 ```
 
 You can always point at your own lists: `--resolvers path/to/resolvers.txt` and

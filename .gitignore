@@ -46,7 +46,7 @@ config.yml
 !.env.example
 !.env.sample
 
-# downloaded data (resolvers / wordlists are fetched by `allfinder update`)
+# downloaded data (resolvers / wordlists are fetched by `all_finder upgrade`)
 allfinder/data/resolvers*.txt
 allfinder/data/wordlist-*.txt
 

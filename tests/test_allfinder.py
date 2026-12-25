@@ -57,7 +57,7 @@ from allfinder.plugins.passive.wayback import Wayback
 from allfinder.report import write_all_reports
 from allfinder.report.csv import write_csv_report
 from allfinder.utils.subprocess import ProcResult, redact_cmd
-from allfinder.core import updater
+from allfinder.core import uninstaller, updater
 
 
 # --------------------------------------------------------------------------- helpers
@@ -924,7 +924,62 @@ def test_cli_validates_empty_and_invalid_inputs() -> None:
     assert runner.invoke(cli_app, ["enum", "-d", "example.com", "--depth", "-1"]).exit_code != 0
     assert runner.invoke(cli_app, ["enum", "-d", "example.com", "--qps", "0"]).exit_code != 0
     assert runner.invoke(cli_app, ["enum", "-d", "example.com", "--concurrency", "0"]).exit_code != 0
-    assert runner.invoke(cli_app, ["update", "--no-self", "--no-data"]).exit_code == 2
+
+
+def test_cli_update_and_upgrade_are_strictly_separated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: list[dict[str, Any]] = []
+
+    async def fake_run_update(cfg: Any, **kwargs: Any) -> tuple[int, list[updater.UpdateResult]]:
+        if kwargs.get("repo_url"):
+            updater.validate_repo_url(str(kwargs["repo_url"]))
+        recorded.append(kwargs)
+        comp = "self" if kwargs.get("do_self") else ("data" if kwargs.get("do_data") else "tools")
+        return 0, [updater.UpdateResult(comp, "up_to_date", "ok")]
+
+    monkeypatch.setattr(updater, "run_update", fake_run_update)
+    monkeypatch.setenv("ALLFINDER_HOME", str(tmp_path / "home"))
+    runner = CliRunner()
+
+    # update: app/code ONLY (no data, no tools)
+    r_upd = runner.invoke(cli_app, ["update", "--check"])
+    assert r_upd.exit_code == 0, r_upd.output
+    assert recorded[-1]["do_self"] is True
+    assert recorded[-1]["do_data"] is False
+    assert recorded[-1]["do_tools"] is False
+    assert recorded[-1]["check_only"] is True
+
+    # update rejects insecure http:// repo override
+    r_bad = runner.invoke(cli_app, ["update", "--repo", "http://evil.example/repo.git"])
+    assert r_bad.exit_code == 2
+
+    # update no longer accepts --data / --large / --tools
+    assert runner.invoke(cli_app, ["update", "--data"]).exit_code != 0
+    assert runner.invoke(cli_app, ["update", "--large"]).exit_code != 0
+
+    # upgrade: data/wordlists/resolvers ONLY (no self-update)
+    r_upg = runner.invoke(cli_app, ["upgrade", "--check"])
+    assert r_upg.exit_code == 0, r_upg.output
+    assert recorded[-1]["do_self"] is False
+    assert recorded[-1]["do_data"] is True
+    assert recorded[-1]["do_tools"] is False
+    assert recorded[-1]["check_only"] is True
+
+    # upgrade --large --tools
+    r_upg_lt = runner.invoke(cli_app, ["upgrade", "--large", "--tools"])
+    assert r_upg_lt.exit_code == 0, r_upg_lt.output
+    assert recorded[-1]["do_self"] is False
+    assert recorded[-1]["do_data"] is True
+    assert recorded[-1]["do_tools"] is True
+    assert recorded[-1]["include_large"] is True
+
+    # upgrade --tools-only
+    r_upg_to = runner.invoke(cli_app, ["upgrade", "--tools-only"])
+    assert r_upg_to.exit_code == 0, r_upg_to.output
+    assert recorded[-1]["do_self"] is False
+    assert recorded[-1]["do_data"] is False
+    assert recorded[-1]["do_tools"] is True
 
 
 # --------------------------------------------------------------------------- Minimal output (3 default files)
@@ -1193,3 +1248,90 @@ async def test_updater_pip_and_pipx_modes_and_api_fallback(
     assert r_pip.status == "updated"
     assert any("pip" in c and "--upgrade" in c for c in calls)
     assert updater.load_install_meta(cfg.data_dir)["installed_sha"] == "3333333abcdef"
+
+
+# --------------------------------------------------------------------------- System-wide remover
+
+
+def test_uninstaller_safety_guards(tmp_path: Path) -> None:
+    assert uninstaller._is_safe_path(Path.home()) is False
+    assert uninstaller._is_safe_path(Path(tmp_path.anchor)) is False
+    fake_bad_repo = tmp_path / "not_allfinder"
+    fake_bad_repo.mkdir()
+    (fake_bad_repo / "pyproject.toml").write_text('[project]\nname = "other"\n', encoding="utf-8")
+    assert uninstaller._is_verified_repo(fake_bad_repo) is False
+
+    fake_repo = tmp_path / "allfinder_clone"
+    fake_repo.mkdir()
+    (fake_repo / "pyproject.toml").write_text('[project]\nname = "allfinder"\n', encoding="utf-8")
+    assert uninstaller._is_verified_repo(fake_repo) is True
+
+    bad_data = tmp_path / "documents"
+    bad_data.mkdir()
+    assert uninstaller._is_safe_data_dir(bad_data) is False
+    good_data = tmp_path / ".allfinder"
+    good_data.mkdir()
+    assert uninstaller._is_safe_data_dir(good_data) is True
+
+
+@pytest.mark.asyncio
+async def test_uninstaller_plan_and_execute_mocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / ".allfinder"
+    data_dir.mkdir()
+    (data_dir / "config.yaml").write_text("keys: {}\n", encoding="utf-8")
+    repo_dir = tmp_path / "allfinder"
+    (repo_dir / ".git").mkdir(parents=True)
+    (repo_dir / "pyproject.toml").write_text('[project]\nname = "allfinder"\n', encoding="utf-8")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "subdomains.txt").write_text("a.example.com\n", encoding="utf-8")
+
+    cfg = Config(data_dir=data_dir)
+    monkeypatch.setattr(uninstaller, "detect_install_mode", lambda *a, **k: ("git", repo_dir))
+    monkeypatch.setattr(uninstaller, "_find_stray_scripts", lambda ex: [])
+
+    # Default plan includes pip + data + repo, NOT ./out
+    items = uninstaller.plan_removal(cfg, repo_root=repo_dir, cwd=tmp_path)
+    kinds = {i.kind for i in items}
+    assert "data" in kinds
+    assert "repo" in kinds
+    assert "out" not in kinds
+
+    # Respect --keep-data, --keep-repo, --with-out
+    items_opts = uninstaller.plan_removal(
+        cfg, keep_data=True, keep_repo=True, with_out=True, repo_root=repo_dir, cwd=tmp_path
+    )
+    kinds_opts = {i.kind for i in items_opts}
+    assert "data" not in kinds_opts
+    assert "repo" not in kinds_opts
+    assert "out" in kinds_opts
+
+    # Dry run via CLI removes nothing
+    runner = CliRunner()
+    monkeypatch.setenv("ALLFINDER_HOME", str(data_dir))
+    res_dry = runner.invoke(cli_app, ["remove", "--dry-run"])
+    assert res_dry.exit_code == 0, res_dry.output
+    assert data_dir.exists()
+    assert repo_dir.exists()
+
+    # Non-interactive CLI without --yes refuses to delete
+    res_refuse = runner.invoke(cli_app, ["remove"])
+    assert res_refuse.exit_code != 0
+    assert data_dir.exists()
+
+    # Execute removal cleanly (mocking pip & deferred scheduling so test stays isolated)
+    async def fake_run_capture(cmd: list[str], **kwargs: Any) -> tuple[list[str], ProcResult]:
+        return ["ok"], ProcResult(returncode=0)
+
+    monkeypatch.setattr(uninstaller, "run_capture", fake_run_capture)
+    monkeypatch.setattr(uninstaller, "_schedule_deferred_delete", lambda paths: (True, "mock"))
+    # Execute data + out removal directly (real safe temp deletes) and verify
+    data_item = [i for i in items if i.kind == "data"]
+    out_item = [i for i in items_opts if i.kind == "out"]
+    code, results = await uninstaller.execute_removal([*data_item, *out_item])
+    assert code == 0
+    assert all(r.status == "removed" for r in results)
+    assert not data_dir.exists()
+    assert not out_dir.exists()
