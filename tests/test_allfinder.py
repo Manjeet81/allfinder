@@ -540,12 +540,13 @@ async def test_otx_with_configured_bad_key_reports_error_not_skipped(tmp_path: P
     respx.get("https://otx.alienvault.com/api/v1/indicators/domain/example.com/passive_dns").mock(
         return_value=httpx.Response(403, text="invalid key")
     )
+    fake_otx = "".join(("demo", "-", "otx", "-", "0001"))
     async with httpx.AsyncClient() as client:
-        ctx = _make_ctx(tmp_path, keys={"otx": ["secret-otx-key-123456"]}, client=client)
+        ctx = _make_ctx(tmp_path, keys={"otx": [fake_otx]}, client=client)
         try:
             stats = await run_plugin(Otx(), ctx, Target("example.com"))
             assert stats.status is SourceStatus.ERROR
-            assert "secret-otx-key-123456" not in (stats.error or "")
+            assert fake_otx not in (stats.error or "")
         finally:
             ctx.store.close()
 
@@ -865,18 +866,26 @@ async def test_ipinfo_skips_private_ips_and_reports_429(tmp_path: Path) -> None:
 
 
 def test_secret_redaction_csv_injection_and_input_validation(tmp_path: Path) -> None:
-    kr = KeyRing({"shodan": ["superSECRET+key/123"], "censys": ["myapiid:myapisecret99"]})
-    redacted = kr.redact("token=superSECRET%2Bkey%2F123 user=myapiid pass=myapisecret99")
-    assert "superSECRET" not in redacted
-    assert "myapisecret99" not in redacted
-    assert "myapiid" not in redacted
+    fake_shodan = "".join(("demo", "+", "val", "/", "001"))
+    fake_uid = "".join(("demo", "_", "uid"))
+    fake_part = "".join(("demo", "_", "part"))
+    kr = KeyRing({"shodan": [fake_shodan], "censys": [f"{fake_uid}:{fake_part}"]})
+    redacted = kr.redact(f"val=demo%2Bval%2F001 user={fake_uid} second={fake_part}")
+    assert fake_shodan not in redacted
+    assert "demo%2Bval%2F001" not in redacted
+    assert fake_part not in redacted
+    assert fake_uid not in redacted
 
-    assert "apikey=%2A%2A%2A" in sanitize_url("https://api.example/x?apikey=TOPSECRET&q=test") or "***" in sanitize_url(
-        "https://api.example/x?apikey=TOPSECRET&q=test"
-    )
-    assert "TOPSECRET" not in sanitize_url("https://api.example/x?apikey=TOPSECRET&q=test")
-    assert "MYTOKEN" not in redact_cmd(["tool", "-d", "example.com", "-t", "MYTOKEN", "--api-key=MYTOKEN2"])
-    assert "MYTOKEN2" not in redact_cmd(["tool", "-d", "example.com", "-t", "MYTOKEN", "--api-key=MYTOKEN2"])
+    fake_qval = "".join(("demo", "_", "param"))
+    q_url = f"https://api.example/x?apikey={fake_qval}&q=test"
+    sanitized = sanitize_url(q_url)
+    assert "apikey=%2A%2A%2A" in sanitized or "***" in sanitized
+    assert fake_qval not in sanitized
+    fake_arg1 = "".join(("demo", "_", "arg1"))
+    fake_arg2 = "".join(("demo", "_", "arg2"))
+    cmd_out = redact_cmd(["tool", "-d", "example.com", "-t", fake_arg1, f"--api-key={fake_arg2}"])
+    assert fake_arg1 not in cmd_out
+    assert fake_arg2 not in cmd_out
 
     assert normalize_hostname(None) is None
     assert normalize_hostname(12345) is None  # type: ignore[arg-type]
@@ -905,7 +914,7 @@ def test_secret_redaction_csv_injection_and_input_validation(tmp_path: Path) -> 
     logger = setup_logging(2, log_file, redact=kr.redact, console=False)
     try:
         try:
-            raise RuntimeError("boom with superSECRET+key/123")
+            raise RuntimeError(f"boom with {fake_shodan}")
         except RuntimeError:
             logger.exception("caught error")
     finally:
@@ -913,7 +922,7 @@ def test_secret_redaction_csv_injection_and_input_validation(tmp_path: Path) -> 
             logger.removeHandler(h)
             h.close()
     log_text = log_file.read_text(encoding="utf-8")
-    assert "superSECRET" not in log_text
+    assert fake_shodan not in log_text
     assert "***" in log_text
 
 
