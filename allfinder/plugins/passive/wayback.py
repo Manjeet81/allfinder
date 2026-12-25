@@ -29,7 +29,10 @@ class Wayback(HttpPlugin):
             "fl": "original",
             "collapse": "urlkey",
         }
-        async for line in self.stream_lines(ctx, API, params=params, max_lines=MAX_LINES, ok=[404]):
+        req_timeout = min(120.0, ctx.timeout_for(self.name, self.default_timeout))
+        async for line in self.stream_lines(
+            ctx, API, params=params, max_lines=MAX_LINES, ok=[404], timeout=req_timeout
+        ):
             for f in self.findings_from_values([line], target):
                 if f.hostname not in seen:
                     seen.add(f.hostname)

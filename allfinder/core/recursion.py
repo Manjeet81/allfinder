@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from allfinder.core.models import SourceKind, Target
 from allfinder.core.normalize import depth_below, in_scope
-from allfinder.core.runner import run_plugins_multi
+from allfinder.core.runner import recursion_blocked, run_plugins_multi
 
 if TYPE_CHECKING:
     from allfinder.core.pipeline import Pipeline
@@ -22,8 +22,10 @@ if TYPE_CHECKING:
 log = logging.getLogger("allfinder.recursion")
 
 
-def sub_roots(pipeline: Pipeline, root: str, *, done: set[str]) -> list[str]:
-    """Pick promising sub-roots under *root* from the current store contents."""
+def sub_roots(
+    pipeline: Pipeline, root: str, *, done: set[str], limit: int | None = None
+) -> list[str]:
+    """Pick the most promising sub-roots under *root*, capped by *limit*."""
     ctx = pipeline.ctx
     min_children = ctx.options.recursion_min_children
     parent_counts: Counter[str] = Counter()
@@ -44,8 +46,14 @@ def sub_roots(pipeline: Pipeline, root: str, *, done: set[str]) -> list[str]:
     for host in resolved_parents:
         if parent_counts.get(host, 0) >= 1 and host not in done:
             candidates.add(host)
-    # never recurse on the root itself; keep only in-scope sub-roots
-    return sorted(c for c in candidates if c != root and in_scope(c, root))
+    # never recurse on the root itself; keep only in-scope sub-roots, ranked by child count
+    ranked = sorted(
+        (c for c in candidates if c != root and in_scope(c, root)),
+        key=lambda c: (-parent_counts.get(c, 0), c not in resolved_parents, c),
+    )
+    if limit is not None and limit > 0:
+        return ranked[:limit]
+    return ranked
 
 
 async def recursion_rounds(pipeline: Pipeline) -> None:
@@ -54,37 +62,51 @@ async def recursion_rounds(pipeline: Pipeline) -> None:
     if opts.depth <= 0:
         return
     registry = pipeline.registry
-    # cheap, fast passive sources + permutation, marked recursive=True
-    recursive_passive = [p for p in pipeline.select(SourceKind.PASSIVE) if p.recursive]
+    blocked = recursion_blocked(ctx)
+    # cheap, fast passive sources; permutation is active-only (must respect --active)
+    recursive_passive = [
+        p for p in pipeline.select(SourceKind.PASSIVE) if p.recursive and p.name not in blocked
+    ]
+    allow_active = opts.active and not opts.passive_only
     permute = (
         [p for p in registry.select(use=["permutation"]) if opts.permute]
-        if registry.has("permutation")
+        if allow_active and registry.has("permutation")
         else []
     )
     done: set[str] = set()
+    cap = max(1, opts.max_recursion_roots)
 
     for depth in range(1, opts.depth + 1):
         if ctx.cancelled or ctx.out_of_time():
             break
-        before = len(ctx.store)
+        # re-filter out sources that became blocked/rate-limited/unreachable in prior rounds
+        recursive_passive = [p for p in recursive_passive if p.name not in blocked]
+        plugins = [*recursive_passive, *permute]
+        if not plugins:
+            log.debug("recursion depth %d: no eligible recursive plugins", depth)
+            break
+        before = len(ctx.store.subdomains(ctx.scope.roots))
         targets: list[Target] = []
         for root in ctx.scope.roots:
-            for sr in sub_roots(pipeline, root, done=done):
+            for sr in sub_roots(pipeline, root, done=done, limit=cap):
                 done.add(sr)
                 targets.append(Target(root=sr, roots=ctx.scope.roots, depth=depth, parent=root))
         if not targets:
             log.debug("recursion depth %d: no new sub-roots", depth)
             break
         ctx.notice(f"recursion depth {depth}: {len(targets)} sub-roots", "info")
-        plugins = [*recursive_passive, *permute]
         await run_plugins_multi(plugins, ctx, targets)
         await pipeline.stage_resolve()
-        if opts.active and not opts.passive_only:
-            active = [p for p in pipeline.select(SourceKind.ACTIVE) if p.recursive]
+        if allow_active:
+            active = [
+                p
+                for p in pipeline.select(SourceKind.ACTIVE)
+                if p.recursive and p.name not in blocked
+            ]
             if active:
                 await run_plugins_multi(active, ctx, targets)
                 await pipeline.stage_resolve()
-        gained = len(ctx.store) - before
-        ctx.log.info("recursion depth %d: +%d names", depth, gained)
+        gained = len(ctx.store.subdomains(ctx.scope.roots)) - before
+        ctx.log.info("recursion depth %d: +%d in-scope names", depth, gained)
         if gained == 0:
             break

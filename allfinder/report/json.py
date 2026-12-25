@@ -17,6 +17,8 @@ def write_json_reports(
     run: RunInfo,
     counts: Mapping[str, int],
     related: list[str],
+    *,
+    full: bool = False,
 ) -> dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     records = [s.to_dict() for s in sorted(subs, key=lambda s: s.hostname)]
@@ -27,6 +29,7 @@ def write_json_reports(
             "started_at": run.started_at.isoformat(),
             "finished_at": run.finished_at.isoformat() if run.finished_at else None,
             "version": run.version,
+            "probe_enabled": bool(run.args.get("probe", False)),
             "args": run.args,
         },
         "counts": dict(counts),
@@ -38,9 +41,12 @@ def write_json_reports(
     with p_json.open("w", encoding="utf-8", newline="\n") as fh:
         json.dump(doc, fh, indent=2, default=str)
         fh.write("\n")
-    p_jsonl = out_dir / "results.jsonl"
-    with p_jsonl.open("w", encoding="utf-8", newline="\n") as fh:
-        for rec in records:
-            fh.write(json.dumps(rec, default=str))
-            fh.write("\n")
-    return {"results.json": p_json, "results.jsonl": p_jsonl}
+    out = {"results.json": p_json}
+    if full:
+        p_jsonl = out_dir / "results.jsonl"
+        with p_jsonl.open("w", encoding="utf-8", newline="\n") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec, default=str))
+                fh.write("\n")
+        out["results.jsonl"] = p_jsonl
+    return out

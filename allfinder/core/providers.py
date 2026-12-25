@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import os
-import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import yaml
 
+from allfinder.core.config import write_private_text
 from allfinder.core.context import RunContext
 
 # allfinder provider -> subfinder provider name (None = same)
@@ -70,10 +69,6 @@ def write_subfinder_provider_config(ctx: RunContext, path: Path | None = None) -
     text = yaml.safe_dump(mapping, sort_keys=True)
     if target.is_file() and target.read_text(encoding="utf-8") == text:
         return target
-    target.write_text(text, encoding="utf-8")
-    try:
-        os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:  # pragma: no cover - Windows ACLs
-        pass
+    write_private_text(target, text)
     ctx.log.debug("subfinder provider config written: %s (%d providers)", target, len(mapping))
     return target

@@ -9,11 +9,14 @@ rows (or on :meth:`flush`) so partial results survive Ctrl+C.
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 from collections.abc import Iterable
+from dataclasses import fields
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -61,7 +64,11 @@ CREATE TABLE IF NOT EXISTS subdomains (
     http_json TEXT,
     takeover_json TEXT,
     depth INTEGER NOT NULL DEFAULT 0,
-    in_scope INTEGER NOT NULL DEFAULT 1
+    in_scope INTEGER NOT NULL DEFAULT 1,
+    dns_status TEXT NOT NULL DEFAULT 'unknown',
+    dns_error TEXT,
+    probe_status TEXT NOT NULL DEFAULT 'unknown',
+    probe_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_subdomains_root ON subdomains(root);
 CREATE TABLE IF NOT EXISTS findings (
@@ -121,6 +128,7 @@ class Store:
         self._in_tx = False
         self._cache: dict[str, Subdomain] = {}
         self._run_sources: dict[str, set[str]] = {}  # hostname -> sources seen this run
+        self._new_this_run: set[str] = set()  # hostnames first inserted in this run
         self.run: RunInfo | None = None
         self._init()
 
@@ -128,10 +136,31 @@ class Store:
     def _init(self) -> None:
         with self._lock:
             if self.path != ":memory:":
+                if os.name != "nt":
+                    try:
+                        os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
+                    except OSError:
+                        pass
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
+            self._ensure_columns()
+
+    def _ensure_columns(self) -> None:
+        """Add new status columns transparently when opening older databases."""
+        existing = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(subdomains)").fetchall()
+        }
+        migrations = (
+            ("dns_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("dns_error", "TEXT"),
+            ("probe_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("probe_error", "TEXT"),
+        )
+        for col, ddl in migrations:
+            if col not in existing:
+                self._conn.execute(f"ALTER TABLE subdomains ADD COLUMN {col} {ddl}")
 
     def _begin(self) -> None:
         if not self._in_tx:
@@ -208,6 +237,7 @@ class Store:
             self.flush()
             self.run = run
             self._run_sources.clear()
+            self._new_this_run.clear()
             self.load(roots_t)
         return run
 
@@ -253,51 +283,93 @@ class Store:
     # ------------------------------------------------------------------ cache
     def load(self, roots: Iterable[str]) -> int:
         """Populate the cache with every known subdomain under *roots*."""
+        roots_list = list(dict.fromkeys(roots))
+        if not roots_list:
+            return 0
         count = 0
         with self._lock:
-            for root in roots:
-                rows = self._conn.execute(
-                    "SELECT * FROM subdomains WHERE root=?", (root,)
-                ).fetchall()
-                for row in rows:
-                    sub = self._row_to_sub(row)
-                    self._cache[sub.hostname] = sub
-                    count += 1
+            # batch-fetch provenance for all roots to avoid N+1 queries
+            sources_by_host: dict[str, set[str]] = {}
+            placeholders = ",".join("?" for _ in roots_list)
+            src_rows = self._conn.execute(
+                f"SELECT DISTINCT f.hostname, f.source FROM findings f"
+                f" JOIN subdomains s ON s.hostname = f.hostname"
+                f" WHERE s.root IN ({placeholders})",
+                tuple(roots_list),
+            ).fetchall()
+            for srow in src_rows:
+                sources_by_host.setdefault(srow["hostname"], set()).add(srow["source"])
+            rows = self._conn.execute(
+                f"SELECT * FROM subdomains WHERE root IN ({placeholders})",
+                tuple(roots_list),
+            ).fetchall()
+            for row in rows:
+                sub = self._row_to_sub(row, sources_by_host.get(row["hostname"], set()))
+                self._cache[sub.hostname] = sub
+                count += 1
         return count
 
-    def _row_to_sub(self, row: sqlite3.Row) -> Subdomain:
+    def _row_to_sub(self, row: sqlite3.Row, sources: set[str] | None = None) -> Subdomain:
         hostname = row["hostname"]
-        with self._lock:
-            srcs = self._conn.execute(
-                "SELECT DISTINCT source FROM findings WHERE hostname=?", (hostname,)
-            ).fetchall()
-        http = json.loads(row["http_json"]) if row["http_json"] else None
+        if sources is None:
+            with self._lock:
+                srcs = self._conn.execute(
+                    "SELECT DISTINCT source FROM findings WHERE hostname=?", (hostname,)
+                ).fetchall()
+            sources = {s["source"] for s in srcs}
+        http_raw = json.loads(row["http_json"]) if row["http_json"] else None
+        http_obj: HttpInfo | None = None
+        if isinstance(http_raw, dict):
+            valid_fields = {f.name for f in fields(HttpInfo)}
+            filtered = {k: v for k, v in http_raw.items() if k in valid_fields}
+            if "url" in filtered:
+                http_obj = HttpInfo(**filtered)
+        resolved = bool(row["resolved"])
+        wildcard = bool(row["wildcard"])
+        keys = set(row.keys())
+        dns_status = (row["dns_status"] if "dns_status" in keys else None) or "unknown"
+        if dns_status == "unknown":
+            if resolved:
+                dns_status = "resolved"
+            elif wildcard:
+                dns_status = "wildcard"
+        probe_status = (row["probe_status"] if "probe_status" in keys else None) or "unknown"
+        if probe_status == "unknown" and http_obj is not None and http_obj.status is not None:
+            if 100 <= http_obj.status <= 599:
+                probe_status = "alive"
         return Subdomain(
             hostname=hostname,
             root=row["root"],
-            sources={s["source"] for s in srcs},
+            sources=set(sources),
             first_seen=_parse_dt(row["first_seen"]),
             last_seen=_parse_dt(row["last_seen"]),
-            resolved=bool(row["resolved"]),
-            wildcard=bool(row["wildcard"]),
+            resolved=resolved,
+            wildcard=wildcard,
             ips=json.loads(row["ips_json"] or "[]"),
             cname=row["cname"],
             asn=row["asn"],
             org=row["org"],
-            http=HttpInfo(**http) if http else None,
+            http=http_obj,
             takeover=json.loads(row["takeover_json"]) if row["takeover_json"] else None,
             depth=int(row["depth"] or 0),
             in_scope=bool(row["in_scope"]),
+            dns_status=dns_status,
+            dns_error=row["dns_error"] if "dns_error" in keys else None,
+            probe_status=probe_status,
+            probe_error=row["probe_error"] if "probe_error" in keys else None,
         )
 
     def __contains__(self, hostname: object) -> bool:
-        return isinstance(hostname, str) and hostname in self._cache
+        with self._lock:
+            return isinstance(hostname, str) and hostname in self._cache
 
     def __len__(self) -> int:
-        return len(self._cache)
+        with self._lock:
+            return len(self._cache)
 
     def get(self, hostname: str) -> Subdomain | None:
-        return self._cache.get(hostname)
+        with self._lock:
+            return self._cache.get(hostname)
 
     # ------------------------------------------------------------------ writes
     def add_finding(
@@ -330,6 +402,8 @@ class Store:
                 if finding.cname:
                     sub.cname = finding.cname
                 self._cache[host] = sub
+                if run_id is not None:
+                    self._new_this_run.add(host)
                 self._conn.execute(
                     "INSERT OR IGNORE INTO subdomains(hostname, root, first_seen_run, last_seen_run,"  # noqa: E501
                     " first_seen, last_seen, cname, ips_json, depth, in_scope)"
@@ -371,48 +445,99 @@ class Store:
         return is_new
 
     def seen_this_run(self, hostname: str) -> bool:
-        return hostname in self._run_sources
+        with self._lock:
+            return hostname in self._run_sources
 
     def update_resolution(self, res: Resolution, *, keep_wildcards: bool = False) -> None:
-        sub = self._cache.get(res.hostname)
-        if sub is None:
-            return
         with self._lock:
+            sub = self._cache.get(res.hostname)
+            if sub is None:
+                return
             self._begin()
+            if res.error and not res.resolved:
+                # transient DNS error/timeout must not erase a previously confirmed resolution
+                low_err = res.error.lower()
+                is_timeout = "timed out" in low_err or "timeout" in low_err
+                sub.dns_status = "timeout" if is_timeout else "error"
+                sub.dns_error = res.error[:300]
+                self._conn.execute(
+                    "UPDATE subdomains SET dns_status=?, dns_error=? WHERE hostname=?",
+                    (sub.dns_status, sub.dns_error, sub.hostname),
+                )
+                self._maybe_commit()
+                return
             sub.ips = list(dict.fromkeys(res.ips))
             sub.cname = res.cname[0] if res.cname else sub.cname
             sub.wildcard = res.wildcard
             sub.resolved = res.resolved and (keep_wildcards or not res.wildcard)
+            if sub.resolved:
+                sub.dns_status = "resolved"
+            elif sub.wildcard:
+                sub.dns_status = "wildcard"
+            else:
+                sub.dns_status = "inactive"
+            sub.dns_error = res.error[:300] if res.error else None
             self._conn.execute(
-                "UPDATE subdomains SET resolved=?, wildcard=?, cname=?, ips_json=? WHERE hostname=?",  # noqa: E501
+                "UPDATE subdomains SET resolved=?, wildcard=?, cname=?, ips_json=?,"
+                " dns_status=?, dns_error=? WHERE hostname=?",
                 (
                     int(sub.resolved),
                     int(sub.wildcard),
                     sub.cname,
                     json.dumps(sub.ips),
+                    sub.dns_status,
+                    sub.dns_error,
                     sub.hostname,
                 ),
             )
             self._maybe_commit()
 
     def update_http(self, hostname: str, info: HttpInfo | None) -> None:
-        sub = self._cache.get(hostname)
-        if sub is None:
-            return
         with self._lock:
+            sub = self._cache.get(hostname)
+            if sub is None:
+                return
             self._begin()
             sub.http = info
+            if info is not None and info.status is not None and 100 <= info.status <= 599:
+                sub.probe_status = "alive"
+                sub.probe_error = None
+            elif info is None:
+                sub.probe_status = "unknown"
+                sub.probe_error = None
             self._conn.execute(
-                "UPDATE subdomains SET http_json=? WHERE hostname=?",
-                (json.dumps(info.to_dict()) if info else None, hostname),
+                "UPDATE subdomains SET http_json=?, probe_status=?, probe_error=? WHERE hostname=?",
+                (
+                    json.dumps(info.to_dict()) if info else None,
+                    sub.probe_status,
+                    sub.probe_error,
+                    hostname,
+                ),
+            )
+            self._maybe_commit()
+
+    def update_probe_status(
+        self, hostname: str, status: str, error: str | None = None
+    ) -> None:
+        """Record a non-alive HTTP probe outcome (inactive / timeout / error / processing_error)."""
+        with self._lock:
+            sub = self._cache.get(hostname)
+            if sub is None:
+                return
+            self._begin()
+            sub.probe_status = status
+            sub.probe_error = error[:300] if error else None
+            self._conn.execute(
+                "UPDATE subdomains SET probe_status=?, probe_error=? WHERE hostname=?",
+                (sub.probe_status, sub.probe_error, hostname),
             )
             self._maybe_commit()
 
     def update_takeover(self, hostname: str, data: dict[str, Any] | None) -> None:
-        sub = self._cache.get(hostname)
-        if sub is None:
-            return
         with self._lock:
+            sub = self._cache.get(hostname)
+            if sub is None:
+                return
             self._begin()
             sub.takeover = data
             self._conn.execute(
@@ -422,10 +547,10 @@ class Store:
             self._maybe_commit()
 
     def update_asn(self, hostname: str, asn: str | None, org: str | None) -> None:
-        sub = self._cache.get(hostname)
-        if sub is None:
-            return
         with self._lock:
+            sub = self._cache.get(hostname)
+            if sub is None:
+                return
             self._begin()
             sub.asn, sub.org = asn, org
             self._conn.execute(
@@ -444,16 +569,17 @@ class Store:
     ) -> list[Subdomain]:
         root_set = set(roots) if roots is not None else None
         out: list[Subdomain] = []
-        for sub in self._cache.values():
-            if root_set is not None and sub.root not in root_set:
-                continue
-            if in_scope is not None and sub.in_scope != in_scope:
-                continue
-            if resolved is not None and sub.resolved != resolved:
-                continue
-            if this_run_only and sub.hostname not in self._run_sources:
-                continue
-            out.append(sub)
+        with self._lock:
+            for sub in self._cache.values():
+                if root_set is not None and sub.root not in root_set:
+                    continue
+                if in_scope is not None and sub.in_scope != in_scope:
+                    continue
+                if resolved is not None and sub.resolved != resolved:
+                    continue
+                if this_run_only and sub.hostname not in self._run_sources:
+                    continue
+                out.append(sub)
         out.sort(key=lambda s: s.hostname)
         return out
 
@@ -469,10 +595,11 @@ class Store:
         if baseline is None:
             raise KeyError(run_id)
         since = baseline.started_at
+        in_baseline = self._first_seen_in(run_id, roots)
         out = [
             s.hostname
             for s in self.subdomains(roots)
-            if s.first_seen > since and s.hostname not in self._first_seen_in(run_id)
+            if s.first_seen > since and s.hostname not in in_baseline
         ]
         return sorted(out)
 
@@ -532,11 +659,30 @@ class Store:
 
     def counts(self, roots: Iterable[str] | None = None) -> dict[str, int]:
         subs = self.subdomains(roots)
+        with self._lock:
+            seen_ids = set(self._run_sources)
+            new_ids = set(self._new_this_run)
         return {
             "total": len(subs),
             "resolved": sum(1 for s in subs if s.resolved),
             "wildcard": sum(1 for s in subs if s.wildcard),
             "alive": sum(1 for s in subs if s.alive),
             "related": len(self.related_domains(roots)),
-            "new_this_run": sum(1 for s in subs if self.run and s.hostname in self._run_sources),
+            "new_this_run": sum(1 for s in subs if self.run and s.hostname in new_ids),
+            "seen_this_run": sum(1 for s in subs if self.run and s.hostname in seen_ids),
+            "dns_resolved": sum(1 for s in subs if s.dns_status == "resolved"),
+            "dns_wildcard": sum(1 for s in subs if s.dns_status == "wildcard"),
+            "dns_inactive": sum(1 for s in subs if s.dns_status == "inactive"),
+            "dns_timeout": sum(1 for s in subs if s.dns_status == "timeout"),
+            "dns_error": sum(1 for s in subs if s.dns_status == "error"),
+            "dns_unknown": sum(1 for s in subs if s.dns_status == "unknown"),
+            "probe_inactive": sum(1 for s in subs if s.probe_status == "inactive"),
+            "probe_timeout": sum(1 for s in subs if s.probe_status == "timeout"),
+            "probe_error": sum(1 for s in subs if s.probe_status == "error"),
+            "probe_processing_error": sum(
+                1 for s in subs if s.probe_status == "processing_error"
+            ),
+            "probe_unknown": sum(
+                1 for s in subs if s.probe_status == "unknown" and not s.alive
+            ),
         }

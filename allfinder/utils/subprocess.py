@@ -19,6 +19,33 @@ import psutil
 
 log = logging.getLogger("allfinder.subprocess")
 
+_SECRET_FLAGS = frozenset(
+    {"-key", "--key", "-k", "-s", "-t", "--token", "-apikey", "--api-key", "--apikey"}
+)
+
+
+def redact_cmd(cmd: Sequence[str]) -> str:
+    """Render *cmd* for debug logs with values of known secret flags redacted."""
+    out: list[str] = []
+    redact_next = False
+    for part in cmd:
+        if redact_next:
+            out.append("***")
+            redact_next = False
+            continue
+        low = part.lower()
+        if low in _SECRET_FLAGS:
+            out.append(part)
+            redact_next = True
+            continue
+        if "=" in part:
+            flag, _, _val = part.partition("=")
+            if flag.lower() in _SECRET_FLAGS:
+                out.append(f"{flag}=***")
+                continue
+        out.append(part)
+    return " ".join(out)
+
 
 class BinaryError(RuntimeError):
     """Raised when a wrapped tool exits non-zero (after streaming what it had)."""
@@ -118,7 +145,7 @@ async def run_stream(
         cwd=str(cwd) if cwd else None,
         limit=4 * 1024 * 1024,
     )
-    log.debug("spawned pid=%s cmd=%s", proc.pid, " ".join(cmd))
+    log.debug("spawned pid=%s cmd=%s", proc.pid, redact_cmd(cmd))
     err_task = asyncio.create_task(_pump_stderr(proc.stderr, res.stderr))
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout if timeout else None

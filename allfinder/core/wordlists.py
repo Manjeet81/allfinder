@@ -170,23 +170,31 @@ def count_lines(path: Path) -> int:
 
 
 async def download(df: DataFile, dest: Path, *, console: Console | None = None) -> Path:
+    if not df.url.startswith(("https://", "http://")):
+        raise ValueError(f"unsupported download URL scheme: {df.url!r}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(60, connect=15), follow_redirects=True
-    ) as client:
-        async with client.stream("GET", df.url) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("Content-Length") or 0)
-            done = 0
-            with tmp.open("wb") as fh:
-                async for chunk in resp.aiter_bytes(1 << 16):
-                    fh.write(chunk)
-                    done += len(chunk)
-            if console is not None:
-                size = f"{done / 1_048_576:.1f} MB" if done > 1_048_576 else f"{done // 1024} KB"
-                console.print(f"  {df.name}: {size}{'' if not total else ''}")
-    tmp.replace(dest)
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(60, connect=15), follow_redirects=True
+        ) as client:
+            async with client.stream("GET", df.url) as resp:
+                resp.raise_for_status()
+                done = 0
+                with tmp.open("wb") as fh:
+                    async for chunk in resp.aiter_bytes(1 << 16):
+                        fh.write(chunk)
+                        done += len(chunk)
+                if console is not None:
+                    size = (
+                        f"{done / 1_048_576:.1f} MB" if done > 1_048_576 else f"{done // 1024} KB"
+                    )
+                    console.print(f"  {df.name}: {size}")
+        tmp.replace(dest)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
     return dest
 
 

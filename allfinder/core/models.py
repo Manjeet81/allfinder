@@ -129,10 +129,19 @@ class Subdomain:
     takeover: dict[str, Any] | None = None
     depth: int = 0
     in_scope: bool = True
+    dns_status: str = "unknown"  # unknown | resolved | wildcard | inactive | timeout | error
+    dns_error: str | None = None
+    probe_status: str = "unknown"  # unknown | alive | inactive | timeout | error | processing_error
+    probe_error: str | None = None
 
     @property
     def alive(self) -> bool:
-        return self.http is not None and self.http.status is not None
+        return (
+            self.http is not None
+            and self.http.status is not None
+            and 100 <= self.http.status <= 599
+            and self.probe_status in ("unknown", "alive")
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -151,6 +160,10 @@ class Subdomain:
             "takeover": self.takeover,
             "depth": self.depth,
             "in_scope": self.in_scope,
+            "dns_status": self.dns_status,
+            "dns_error": self.dns_error,
+            "probe_status": self.probe_status,
+            "probe_error": self.probe_error,
         }
 
 
@@ -161,6 +174,7 @@ class SourceStatus(enum.StrEnum):
     ERROR = "error"
     SKIPPED = "skipped"
     TIMEOUT = "timeout"
+    RATE_LIMITED = "rate_limited"
 
 
 @dataclass(slots=True)
@@ -175,9 +189,13 @@ class SourceStats:
     error: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    attempts: int = 0
+    error_count: int = 0
+    timeout_count: int = 0
+    rate_limited_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "source": self.source,
             "status": self.status.value,
             "found": self.found,
@@ -185,6 +203,12 @@ class SourceStats:
             "duration": round(self.duration, 3),
             "error": self.error,
         }
+        if self.attempts > 1:
+            out["attempts"] = self.attempts
+            out["error_count"] = self.error_count
+            out["timeout_count"] = self.timeout_count
+            out["rate_limited_count"] = self.rate_limited_count
+        return out
 
 
 @dataclass(slots=True)

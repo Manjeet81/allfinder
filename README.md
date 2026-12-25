@@ -101,7 +101,9 @@ Then, on any OS:
 
 ```bash
 allfinder doctor          # which binaries / API keys / data files are present
-allfinder update          # download resolvers, wordlists, takeover fingerprints
+all_finder update         # pull latest code from GitHub + refresh data files (`allfinder update` works too)
+all_finder update --check # check GitHub for new commits without modifying anything
+all_finder update --tools # also run scripts/install_tools.* for optional binaries
 allfinder config init     # create ~/.allfinder/config.yaml for API keys
 ```
 
@@ -163,17 +165,17 @@ allfinder config set keys.shodan=KEY1,KEY2
 
 ## Output
 
-Each run writes `out/<domain>/<timestamp>/`, all plain and `grep`/`jq`-friendly:
+Each run writes **3 focused files** to `out/<domain>/<timestamp>/`:
 
 | file | contents |
 |------|----------|
-| `subdomains.txt` | every in-scope hostname |
-| `resolved.txt` / `wildcards.txt` | resolving names / wildcard-only names |
-| `alive.txt` | URLs that answered the HTTP probe |
-| `related_domains.txt` | out-of-scope names found via CT / SPF / records |
-| `results.json` / `.jsonl` / `.csv` | full records: sources, IPs, CNAME, HTTP, ASN, takeover |
-| `sources.txt` | per-source contribution and timing |
-| `run.log` | full run log (API keys redacted) |
+| `alive.txt` | live website URLs that answered the HTTP probe (empty until `--probe` is used) |
+| `subdomains.txt` | every deduplicated in-scope hostname |
+| `results.json` | complete structured results: metadata, DNS/probe breakdowns, sources, records |
+
+Pass `--full-output` to also generate `resolved.txt`, `wildcards.txt`, `related_domains.txt`,
+`results.jsonl`, `results.csv`, `sources.txt`, and `run.log` (or pass `-v` / `--log-file <path>`
+to write `run.log` alone).
 
 Exit codes: `0` success, `1` usage error, `2` finished with some source
 errors, `130` interrupted (partial results still written).

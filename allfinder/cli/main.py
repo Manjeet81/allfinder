@@ -23,6 +23,7 @@ from allfinder.core.config import (
     example_config_text,
     load_config,
     set_config_value,
+    write_private_text,
 )
 from allfinder.core.context import RunContext, RunOptions
 from allfinder.core.http import make_client
@@ -195,6 +196,17 @@ def enum(  # noqa: PLR0913 - CLI surface
         bool, typer.Option("--no-color", help="Plain output, no live table.")
     ] = False,
     keep_tmp: Annotated[bool, typer.Option("--keep-tmp", help="Keep temporary files.")] = False,
+    full_output: Annotated[
+        bool,
+        typer.Option(
+            "--full-output",
+            help="Also write resolved/wildcards/related/jsonl/csv/sources/run.log files.",
+        ),
+    ] = False,
+    log_file: Annotated[
+        Path | None,
+        typer.Option("--log-file", help="Write detailed debug log to this path."),
+    ] = None,
     verbose: Annotated[
         int, typer.Option("-v", "--verbose", count=True, help="-v info, -vv debug.")
     ] = 0,
@@ -273,6 +285,7 @@ def enum(  # noqa: PLR0913 - CLI surface
         include_out_of_scope=bool(
             prof.get("include_out_of_scope", cfg.results.include_out_of_scope)
         ),
+        full_output=full_output,
         silent=silent,
         json_lines=json_lines,
         no_color=no_color,
@@ -286,11 +299,20 @@ def enum(  # noqa: PLR0913 - CLI surface
         resume=resume,
         max_permutations=cfg.active.max_permutations,
         recursion_min_children=cfg.active.recursion_min_children,
+        max_recursion_roots=cfg.active.max_recursion_roots,
         max_new_per_round=cfg.active.max_new_per_round,
         skip_resolve=skip_resolve or bool(prof.get("passive_only", False)),
     )
     if silent and json_lines:
         _fail("--silent and --json-lines are mutually exclusive")
+    if opts.depth < 0:
+        _fail("--depth must be >= 0")
+    if opts.concurrency < 1:
+        _fail("--concurrency must be >= 1")
+    if opts.qps < 1:
+        _fail("--qps must be >= 1")
+    if opts.timeout_per_source is not None and opts.timeout_per_source < 1:
+        _fail("--timeout-per-source must be >= 1")
 
     scope = Scope(roots)
     registry = get_registry()
@@ -300,16 +322,21 @@ def enum(  # noqa: PLR0913 - CLI surface
         _fail(str(exc), EXIT_USAGE)
 
     store = Store(_store_path(cfg, db))
-    run_dir = _prepare_out_dir(out_dir, roots, store, resume)
-    run = store.start_run(
-        roots,
-        args=opts.to_dict(),
-        version=__version__,
-        out_dir=run_dir,
-        run_id=resume,
-    )
+    try:
+        run_dir = _prepare_out_dir(out_dir, roots, store, resume)
+        run = store.start_run(
+            roots,
+            args=opts.to_dict(),
+            version=__version__,
+            out_dir=run_dir,
+            run_id=resume,
+        )
+    except BaseException:
+        store.close()
+        raise
     keys = KeyRing(cfg.keys)
-    setup_logging(verbose, run_dir / "run.log", redact=keys.redact, console=verbose > 0)
+    effective_log = log_file or ((run_dir / "run.log") if (full_output or verbose > 0) else None)
+    setup_logging(verbose, effective_log, redact=keys.redact, console=verbose > 0)
     ui = UI(silent=silent, json_lines=json_lines, no_color=no_color)
     mode = "passive" if not opts.active else "passive+active"
     if not opts.skip_resolve:
@@ -650,8 +677,7 @@ def config_init(
     p = path or default_config_path()
     if p.exists() and not force:
         _fail(f"{p} exists (use --force to overwrite)")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(example_config_text(), encoding="utf-8")
+    write_private_text(p, example_config_text())
     typer.echo(f"wrote {p}")
 
 
@@ -683,7 +709,10 @@ def config_set(
         _fail("expected key=value")
     key, value = assignment.split("=", 1)
     p = path or default_config_path()
-    set_config_value(p, key.strip(), value.strip())
+    try:
+        set_config_value(p, key.strip(), value.strip())
+    except ValueError as exc:
+        _fail(str(exc))
     shown = "***" if key.strip().startswith("keys.") else value.strip()
     typer.echo(f"{p}: {key.strip()} = {shown}")
 
@@ -694,17 +723,95 @@ def config_set(
 @app.command()
 def update(
     config_path: Annotated[Path | None, typer.Option("--config")] = None,
-    force: Annotated[
-        bool, typer.Option("--force", help="Re-download even if files are fresh.")
+    do_self: Annotated[
+        bool,
+        typer.Option(
+            "--self/--no-self",
+            help="Check GitHub and update allfinder code + dependencies.",
+        ),
+    ] = True,
+    do_data: Annotated[
+        bool,
+        typer.Option(
+            "--data/--no-data",
+            help="Refresh resolvers, wordlists, and takeover fingerprints.",
+        ),
+    ] = True,
+    do_tools: Annotated[
+        bool,
+        typer.Option(
+            "--tools",
+            help="Also run external-tool installer script (scripts/install_tools.*).",
+        ),
     ] = False,
+    check_only: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Check GitHub and data freshness without making changes.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Force reinstall/re-download even if up to date."),
+    ] = False,
+    large: Annotated[
+        bool,
+        typer.Option("--large", help="Also download the large (~9M) wordlist."),
+    ] = False,
+    branch: Annotated[
+        str | None,
+        typer.Option("--branch", help="GitHub branch to check/pull (default: tracked or main)."),
+    ] = None,
+    repo: Annotated[
+        str | None,
+        typer.Option("--repo", help="HTTPS GitHub repository URL override."),
+    ] = None,
 ) -> None:
-    """Download/refresh resolvers, wordlists and takeover fingerprints."""
+    """Update allfinder from GitHub, refresh data files, and optionally update tools."""
+    from allfinder.core.updater import run_update
+
+    if not (do_self or do_data or do_tools):
+        _fail("nothing selected: enable at least one of --self, --data, or --tools", 2)
+
     cfg = _load_config(config_path)
+    keys = KeyRing(cfg.keys)
+    console = Console(stderr=True, highlight=False)
     try:
-        from allfinder.core.wordlists import update_all
-    except ImportError:
-        _fail("update is not available in this build")
-    asyncio.run(update_all(cfg, force=force, console=Console(stderr=True)))
+        code, results = asyncio.run(
+            run_update(
+                cfg,
+                do_self=do_self,
+                do_data=do_data,
+                do_tools=do_tools,
+                repo_url=repo,
+                branch=branch,
+                check_only=check_only,
+                force=force,
+                include_large=large,
+                redact=keys.redact,
+                console=console,
+            )
+        )
+    except ValueError as exc:
+        _fail(str(exc), 2)
+
+    styles = {
+        "updated": "[green]updated[/green]",
+        "up_to_date": "[green]up to date[/green]",
+        "update_available": "[cyan]update available[/cyan]",
+        "skipped": "[yellow]skipped[/yellow]",
+        "blocked": "[yellow]blocked[/yellow]",
+        "failed": "[red]failed[/red]",
+    }
+    console.print()
+    for r in results:
+        label = styles.get(r.status, r.status)
+        console.print(f"  {r.component:<6} {label} — {r.message}")
+        if r.commits:
+            for line in r.commits:
+                console.print(f"         [dim]{line}[/dim]")
+    raise typer.Exit(code)
 
 
 def main() -> None:  # console_scripts entry point helper

@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 
 from allfinder.core.context import RunContext
 from allfinder.core.models import Finding, SourceKind, Target
-from allfinder.plugins.base import HttpPlugin
+from allfinder.plugins.base import HttpError, HttpPlugin, RateLimited
 
 API = "https://api.hackertarget.com/hostsearch/"
 
@@ -27,9 +27,16 @@ class HackerTarget(HttpPlugin):
         if key:
             params["apikey"] = key
         text = await self.get_text(ctx, API, params=params, key=key)
-        low = text.lower()
-        if "api count exceeded" in low or low.startswith("error"):
-            raise RuntimeError(text.strip()[:120])
+        stripped = text.strip()
+        low = stripped.lower()
+        if "api count exceeded" in low or "rate limit" in low:
+            if key and self.key_provider:
+                ctx.keys.mark_bad(self.key_provider, key)
+            raise RateLimited(stripped[:160], status=429, url=API)
+        if "no records found" in low:
+            return
+        if low.startswith("error"):
+            raise HttpError(stripped[:160], status=400, url=API)
         for line in text.splitlines():
             parts = line.split(",")
             host = parts[0].strip()

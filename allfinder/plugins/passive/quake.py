@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 
 from allfinder.core.context import RunContext
 from allfinder.core.models import Finding, SourceKind, Target
-from allfinder.plugins.base import HttpPlugin
+from allfinder.plugins.base import HttpError, HttpPlugin, RateLimited
 from allfinder.utils.text import dig
 
 API = "https://quake.360.net/api/v3/search/quake_service"
@@ -42,7 +42,11 @@ class Quake(HttpPlugin):
             if not isinstance(data, dict):
                 break
             if data.get("code") not in (0, "0", None):
-                raise RuntimeError(str(data.get("message") or f"quake error {data.get('code')}"))
+                msg = str(data.get("message") or f"quake error {data.get('code')}")
+                low = msg.lower()
+                if "rate" in low or "limit" in low or "quota" in low:
+                    raise RateLimited(msg, status=429, url=API)
+                raise HttpError(msg, status=400, url=API)
             items = data.get("data") or []
             for item in items:
                 host = dig(item, "service", "http", "host")

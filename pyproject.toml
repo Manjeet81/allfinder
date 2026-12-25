@@ -22,6 +22,7 @@ dependencies = [
 
 [project.scripts]
 allfinder = "allfinder.cli.main:app"
+all_finder = "allfinder.cli.main:app"
 
 [project.entry-points."allfinder.plugins"]
 # third-party packages can register plugins here: name = "pkg.module:PluginClass"

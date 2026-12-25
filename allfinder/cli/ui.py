@@ -27,11 +27,32 @@ _STATUS_STYLE = {
     SourceStatus.RUNNING: ("cyan", "*"),
     SourceStatus.DONE: ("green", "+"),
     SourceStatus.SKIPPED: ("yellow", "!"),
+    SourceStatus.RATE_LIMITED: ("yellow", "!"),
     SourceStatus.TIMEOUT: ("red", "x"),
     SourceStatus.ERROR: ("red", "x"),
 }
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-_DONE_STATES = (SourceStatus.DONE, SourceStatus.ERROR, SourceStatus.TIMEOUT)
+_DONE_STATES = (
+    SourceStatus.DONE,
+    SourceStatus.ERROR,
+    SourceStatus.TIMEOUT,
+    SourceStatus.RATE_LIMITED,
+)
+
+
+def _format_note(s: SourceStats, width: int) -> str:
+    note = s.error or ""
+    if s.attempts > 1 and (s.error_count or s.timeout_count or s.rate_limited_count):
+        parts: list[str] = []
+        if s.error_count:
+            parts.append(f"{s.error_count} err")
+        if s.timeout_count:
+            parts.append(f"{s.timeout_count} timeout")
+        if s.rate_limited_count:
+            parts.append(f"{s.rate_limited_count} limited")
+        prefix = f"[{', '.join(parts)} / {s.attempts} calls] "
+        note = prefix + note
+    return truncate(note, width) if note else ""
 
 
 def _mmss(seconds: float) -> str:
@@ -167,7 +188,7 @@ class UI:
         t = Table(box=None, pad_edge=False, show_header=True, header_style="bold dim", expand=False)
         t.add_column(" ", width=1)
         t.add_column("source", min_width=16)
-        t.add_column("status", min_width=8)
+        t.add_column("status", min_width=12)
         t.add_column("found", justify="right", min_width=6)
         t.add_column("new", justify="right", min_width=6)
         t.add_column("time", justify="right", min_width=7)
@@ -175,7 +196,7 @@ class UI:
         for s in ordered:
             style, sym = _STATUS_STYLE[s.status]
             mark = spin if s.status is SourceStatus.RUNNING else sym
-            note = truncate(s.error, 64) if s.error else ""
+            note = _format_note(s, 64)
             t.add_row(
                 Text(mark, style=style),
                 s.source,
@@ -186,9 +207,10 @@ class UI:
                 Text(note, style="dim"),
             )
 
-        # footer: live counters that keep moving even when nothing changes
-        found = sum(s.found for s in items)
-        new = sum(s.unique for s in items)
+        # footer: live discovery counters (exclude 'resolve' which checks existing hosts)
+        discovery = [s for s in items if s.source != "resolve"]
+        found = sum(s.found for s in discovery)
+        new = sum(s.unique for s in discovery)
         done = sum(1 for s in items if s.status in _DONE_STATES)
         skipped = sum(1 for s in items if s.status is SourceStatus.SKIPPED)
         total = len(items)
@@ -223,11 +245,12 @@ class UI:
             return
         self._printed[s.source] = s.status
         _, sym = _STATUS_STYLE[s.status]
-        line = f"  [{sym}] {s.source:<16} {s.status.value:<8}"
+        line = f"  [{sym}] {s.source:<16} {s.status.value:<12}"
         if s.status in _DONE_STATES:
             line += f" {s.found:>6} found {s.unique:>6} new  {human_duration(s.duration):>7}"
-        if s.error:
-            line += f"  {truncate(s.error, 80)}"
+        note = _format_note(s, 80)
+        if note:
+            line += f"  {note}"
         self.err.print(line, markup=False)
 
     def summary(
@@ -238,12 +261,14 @@ class UI:
         *,
         elapsed: float,
         interrupted: bool = False,
+        probe_enabled: bool = False,
+        files: Iterable[str] | None = None,
     ) -> None:
         if self.quiet:
             return
         t = Table(title=None, box=None, header_style="bold", pad_edge=False)
         t.add_column("Source", min_width=16)
-        t.add_column("Status", min_width=8)
+        t.add_column("Status", min_width=12)
         t.add_column("Found", justify="right")
         t.add_column("Unique", justify="right")
         t.add_column("Time", justify="right")
@@ -260,16 +285,21 @@ class UI:
                 human_int(s.found),
                 human_int(s.unique),
                 human_duration(s.duration),
-                Text(truncate(s.error, 60) if s.error else "", style="dim"),
+                Text(_format_note(s, 60), style="dim"),
             )
         self.err.print()
         self.err.rule("[bold]results[/bold]", style="dim")
         self.err.print(t)
         self.err.print()
+        alive = counts.get("alive", 0)
+        if probe_enabled or alive > 0:
+            alive_label = f"{human_int(alive)} alive"
+        else:
+            alive_label = "not probed (use --probe)"
         line = (
             f"  [bold green]{human_int(counts.get('total', 0))}[/bold green] subdomains"
             f"   •   [bold]{human_int(counts.get('resolved', 0))}[/bold] resolved"
-            f"   •   {human_int(counts.get('alive', 0))} alive"
+            f"   •   {alive_label}"
             f"   •   {human_int(counts.get('wildcard', 0))} wildcard-only"
             f"   •   {human_int(counts.get('new_this_run', 0))} new this run"
             f"   •   {human_duration(elapsed)}"
@@ -277,10 +307,39 @@ class UI:
         if counts.get("related"):
             line += f"   •   {human_int(counts['related'])} related"
         self.err.print(line)
+        dns_parts = [
+            f"{human_int(counts[k])} {label}"
+            for k, label in (
+                ("dns_inactive", "inactive"),
+                ("dns_timeout", "timeout"),
+                ("dns_error", "error"),
+                ("dns_unknown", "unknown"),
+            )
+            if counts.get(k, 0) > 0
+        ]
+        if dns_parts:
+            self.err.print(f"  [dim]dns breakdown: {' · '.join(dns_parts)}[/dim]")
+        probe_parts = [
+            f"{human_int(counts[k])} {label}"
+            for k, label in (
+                ("alive", "alive"),
+                ("probe_inactive", "inactive"),
+                ("probe_timeout", "timeout"),
+                ("probe_error", "error"),
+                ("probe_processing_error", "proc_error"),
+                ("probe_unknown", "unknown"),
+            )
+            if counts.get(k, 0) > 0
+        ]
+        if probe_enabled and probe_parts:
+            self.err.print(f"  [dim]probe breakdown: {' · '.join(probe_parts)}[/dim]")
         if interrupted:
             self.err.print("  [yellow]interrupted: partial results were written.[/yellow]")
         if out_dir is not None:
-            self.err.print(f"  output: [bold]{out_dir}[/bold]")
+            file_list = f"  [dim]({', '.join(files)})[/dim]" if files else ""
+            self.err.print(f"  output: [bold]{out_dir}[/bold]{file_list}")
+        if not probe_enabled and counts.get("alive", 0) == 0:
+            self.err.print("  [dim]note: alive.txt is empty because probing was not run (add --probe).[/dim]")
         self.err.print()
 
     def print(self, *args: object, **kwargs: object) -> None:

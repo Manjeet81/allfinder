@@ -140,6 +140,12 @@ class Pipeline:
                 task.uncancel()
             log.warning("interrupted; writing partial results")
         finally:
+            if ctx.resolver_pool is not None:
+                try:
+                    await ctx.resolver_pool.close()
+                except Exception:  # pragma: no cover - best-effort cleanup
+                    pass
+                ctx.resolver_pool = None
             result = self._finish(result, time.monotonic() - t0)
         return result
 
@@ -154,7 +160,13 @@ class Pipeline:
         counts = ctx.store.counts(ctx.scope.roots)
         try:
             result.files = write_all_reports(
-                ctx.out_dir, subs=subs, related=related, stats=stats, run=ctx.run, counts=counts
+                ctx.out_dir,
+                subs=subs,
+                related=related,
+                stats=stats,
+                run=ctx.run,
+                counts=counts,
+                full=ctx.options.full_output,
             )
         except OSError as exc:
             log.error("could not write reports: %s", exc)
@@ -162,7 +174,7 @@ class Pipeline:
         result.errors = [
             f"{s.source}: {s.error}"
             for s in stats
-            if s.status in (SourceStatus.ERROR, SourceStatus.TIMEOUT)
+            if s.status in (SourceStatus.ERROR, SourceStatus.TIMEOUT, SourceStatus.RATE_LIMITED)
         ]
         if result.interrupted:
             result.exit_code = EXIT_INTERRUPTED
@@ -173,7 +185,13 @@ class Pipeline:
         if self.ui is not None:
             self.ui.stop()
             self.ui.summary(
-                stats, counts, ctx.out_dir, elapsed=elapsed, interrupted=result.interrupted
+                stats,
+                counts,
+                ctx.out_dir,
+                elapsed=elapsed,
+                interrupted=result.interrupted,
+                probe_enabled=ctx.options.probe,
+                files=list(result.files),
             )
         if not ctx.options.keep_tmp:
             shutil.rmtree(ctx.tmpdir, ignore_errors=True)

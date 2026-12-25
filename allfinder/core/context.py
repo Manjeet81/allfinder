@@ -39,6 +39,7 @@ class RunOptions:
     max_time: float | None = None  # seconds
     keep_wildcards: bool = False
     include_out_of_scope: bool = False
+    full_output: bool = False
     silent: bool = False
     json_lines: bool = False
     no_color: bool = False
@@ -52,6 +53,7 @@ class RunOptions:
     resume: str | None = None
     max_permutations: int = 200_000
     recursion_min_children: int = 3
+    max_recursion_roots: int = 10
     max_new_per_round: int = 50_000
     skip_resolve: bool = False
 
@@ -69,6 +71,7 @@ class RunOptions:
             "max_time": self.max_time,
             "keep_wildcards": self.keep_wildcards,
             "include_out_of_scope": self.include_out_of_scope,
+            "full_output": self.full_output,
             "use": list(self.use),
             "exclude": list(self.exclude),
             "search_engines": self.search_engines,

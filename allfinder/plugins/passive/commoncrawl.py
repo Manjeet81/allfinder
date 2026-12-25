@@ -27,25 +27,32 @@ class CommonCrawl(HttpPlugin):
         info = await self.get_json(ctx, COLLINFO)
         if not isinstance(info, list):
             return
-        apis = [i.get("cdx-api") for i in info if isinstance(i, dict) and i.get("cdx-api")]
+        apis = [str(a) for a in (i.get("cdx-api") for i in info if isinstance(i, dict)) if a]
+        if not apis:
+            return
+        req_timeout = min(90.0, ctx.timeout_for(self.name, self.default_timeout))
+        selected = apis[:INDICES]
         seen: set[str] = set()
-        for api in [str(a) for a in apis[:INDICES]]:
+        for api in selected:
             params = {"url": f"*.{target.root}", "output": "json", "fl": "url"}
             try:
                 async for line in self.stream_lines(
-                    ctx, api, params=params, max_lines=MAX_LINES, ok=[404]
+                    ctx, api, params=params, max_lines=MAX_LINES, ok=[404], timeout=req_timeout
                 ):
                     url = line
                     if line.startswith("{"):
                         try:
-                            url = json.loads(line).get("url", "")
+                            obj = json.loads(line)
                         except ValueError:
                             continue
+                        if not isinstance(obj, dict):
+                            continue
+                        url = str(obj.get("url") or "")
                     for f in self.findings_from_values([url], target):
                         if f.hostname not in seen:
                             seen.add(f.hostname)
                             yield f
             except Exception as exc:  # one broken index must not kill the others
                 self.log.debug("commoncrawl index %s failed: %s", api, exc)
-                if not seen and api == apis[min(INDICES, len(apis)) - 1]:
+                if not seen and api == selected[-1]:
                     raise

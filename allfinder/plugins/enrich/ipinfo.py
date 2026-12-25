@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import AsyncIterator
 
 from allfinder.core.context import RunContext
+from allfinder.core.http import HttpError, RateLimited
 from allfinder.core.models import Finding, SourceKind, Target
 from allfinder.plugins.base import HttpPlugin
 
@@ -27,7 +29,11 @@ class IpInfo(HttpPlugin):
         ip_to_hosts: dict[str, list[str]] = {}
         for sub in ctx.store.subdomains([target.apex], resolved=True):
             for ip in sub.ips:
-                if ":" not in ip:
+                try:
+                    addr = ipaddress.ip_address(ip)
+                except ValueError:
+                    continue
+                if isinstance(addr, ipaddress.IPv4Address) and addr.is_global:
                     ip_to_hosts.setdefault(ip, []).append(sub.hostname)
         ips = list(ip_to_hosts)
         if not ips:
@@ -39,11 +45,16 @@ class IpInfo(HttpPlugin):
             payload = [{"query": ip, "fields": FIELDS} for ip in batch]
             data = await self.request(ctx, "POST", BATCH_API, json=payload, ok=[429])
             if data.status_code == 429:
-                return
+                await data.aclose()
+                raise RateLimited(f"HTTP 429 from {BATCH_API}", status=429, url=BATCH_API)
             try:
                 rows = data.json()
-            except ValueError:
-                return
+            except ValueError as exc:
+                raise HttpError(
+                    f"invalid JSON (HTTP {data.status_code}) from {BATCH_API}",
+                    status=data.status_code,
+                    url=BATCH_API,
+                ) from exc
             for row in rows if isinstance(rows, list) else []:
                 if not isinstance(row, dict) or row.get("status") != "success":
                     continue

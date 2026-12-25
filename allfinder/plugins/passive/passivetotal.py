@@ -9,7 +9,7 @@ import httpx
 
 from allfinder.core.context import RunContext
 from allfinder.core.models import Finding, SourceKind, Target
-from allfinder.plugins.base import HttpPlugin
+from allfinder.plugins.base import HttpError, HttpPlugin, RateLimited
 from allfinder.utils.text import iter_strings
 
 
@@ -141,7 +141,11 @@ class CriminalIp(HttpPlugin):
             ok=[404],
         )
         if isinstance(data, dict) and data.get("status") not in (200, None):
-            raise RuntimeError(str(data.get("message") or "criminalip error"))
+            msg = str(data.get("message") or "criminalip error")
+            low = msg.lower()
+            if "rate" in low or "limit" in low or "quota" in low:
+                raise RateLimited(msg, status=429, url="https://api.criminalip.io/v1/domain/reports")
+            raise HttpError(msg, status=400, url="https://api.criminalip.io/v1/domain/reports")
         for f in self.findings_from_values(list(iter_strings(data)), target):
             yield f
 

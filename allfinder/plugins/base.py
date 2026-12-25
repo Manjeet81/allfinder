@@ -8,6 +8,7 @@ survive timeouts and Ctrl+C.
 from __future__ import annotations
 
 import abc
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from typing import Any, ClassVar
@@ -15,10 +16,20 @@ from typing import Any, ClassVar
 import httpx
 
 from allfinder.core.context import RunContext
-from allfinder.core.http import AuthError, HttpError, RateLimited, fetch
+from allfinder.core.http import (
+    RETRY_STATUSES,
+    AuthError,
+    HttpError,
+    RateLimited,
+    _retry_after,
+    _sleep_for,
+    fetch,
+    host_of,
+    sanitize_url,
+)
 from allfinder.core.models import Finding, Requirement, SourceKind, Target
 from allfinder.core.normalize import extract_hostnames, normalize_hostname, split_names
-from allfinder.utils.subprocess import ProcResult, run_stream
+from allfinder.utils.subprocess import ProcResult, redact_cmd, run_stream
 
 __all__ = [
     "AuthError",
@@ -157,6 +168,7 @@ class HttpPlugin(Plugin):
         rate: float | None = None,
         rate_key: str | None = None,
         key: str | None = None,
+        retries: int | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
         """One request through the shared client; on 401/403/429 the key is rotated."""
@@ -165,7 +177,7 @@ class HttpPlugin(Plugin):
                 ctx.http,
                 method,
                 url,
-                retries=self.retries,
+                retries=self.retries if retries is None else retries,
                 limiter=ctx.limiter,
                 rate=self.rate_limit if rate is None else rate,
                 rate_key=rate_key,
@@ -188,7 +200,13 @@ class HttpPlugin(Plugin):
         try:
             return resp.json()
         except ValueError as exc:
-            raise HttpError(f"invalid JSON from {url}", status=resp.status_code, url=url) from exc
+            safe_url = sanitize_url(url)
+            ct = resp.headers.get("content-type", "unknown").split(";", 1)[0].strip()
+            raise HttpError(
+                f"invalid JSON (HTTP {resp.status_code}, {ct}) from {safe_url}",
+                status=resp.status_code,
+                url=safe_url,
+            ) from exc
 
     async def get_text(self, ctx: RunContext, url: str, **kwargs: Any) -> str:
         resp = await self.get(ctx, url, **kwargs)
@@ -202,30 +220,72 @@ class HttpPlugin(Plugin):
         method: str = "GET",
         ok: Iterable[int] | None = None,
         max_lines: int | None = None,
+        retries: int | None = None,
+        timeout: float | httpx.Timeout | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
-        """Stream a (potentially huge) text response line by line."""
-        await ctx.limiter.acquire(url.split("/")[2] if "//" in url else url, self.rate_limit)
+        """Stream a (potentially huge) text response line by line with retries."""
         ok_set = set(ok or ())
-        n = 0
-        async with ctx.http.stream(method, url, **kwargs) as resp:
-            if resp.status_code >= 400 and resp.status_code not in ok_set:
-                await resp.aread()
-                body = resp.text[:200].replace("\n", " ")
-                msg = f"HTTP {resp.status_code} for {url}: {body}"
-                if resp.status_code == 429:
-                    raise RateLimited(msg, status=resp.status_code, url=url)
-                if resp.status_code in (401, 403):
-                    raise AuthError(msg, status=resp.status_code, url=url)
-                raise HttpError(msg, status=resp.status_code, url=url)
-            async for line in resp.aiter_lines():
-                line = line.rstrip("\r")
-                if not line:
+        safe_url = sanitize_url(url)
+        max_retries = self.retries if retries is None else retries
+        backoff = ctx.config.http.backoff
+        if isinstance(timeout, (int, float)):
+            req_timeout: httpx.Timeout | None = httpx.Timeout(
+                float(timeout), connect=min(15.0, float(timeout))
+            )
+        else:
+            req_timeout = timeout
+        if req_timeout is not None:
+            kwargs["timeout"] = req_timeout
+
+        attempt = 0
+        yielded = 0
+        while True:
+            await ctx.limiter.acquire(host_of(url), self.rate_limit)
+            try:
+                async with ctx.http.stream(method, url, **kwargs) as resp:
+                    status = resp.status_code
+                    if status >= 400 and status not in ok_set:
+                        if status in RETRY_STATUSES and attempt < max_retries and yielded == 0:
+                            delay = _retry_after(resp) or _sleep_for(attempt, backoff)
+                            self.log.debug(
+                                "%s %s -> %s, retrying in %.1fs", method, safe_url, status, delay
+                            )
+                            await asyncio.sleep(delay)
+                            attempt += 1
+                            continue
+                        await resp.aread()
+                        body = resp.text[:200].replace("\n", " ")
+                        msg = f"HTTP {status} for {safe_url}" + (f": {body}" if body else "")
+                        if status == 429:
+                            raise RateLimited(msg, status=status, url=safe_url)
+                        if status in (401, 403):
+                            raise AuthError(msg, status=status, url=safe_url)
+                        raise HttpError(msg, status=status, url=safe_url)
+                    async for line in resp.aiter_lines():
+                        line = line.rstrip("\r")
+                        if not line:
+                            continue
+                        yield line
+                        yielded += 1
+                        if max_lines is not None and yielded >= max_lines:
+                            return
+                    return
+            except httpx.TransportError as exc:
+                if attempt < max_retries and yielded == 0:
+                    delay = _sleep_for(attempt, backoff)
+                    self.log.debug(
+                        "%s %s -> %s, retrying in %.1fs",
+                        method,
+                        safe_url,
+                        type(exc).__name__,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    attempt += 1
                     continue
-                yield line
-                n += 1
-                if max_lines is not None and n >= max_lines:
-                    break
+                detail = str(exc).strip() or "no details"
+                raise HttpError(f"{type(exc).__name__}: {detail}", url=safe_url) from exc
 
     def key(self, ctx: RunContext) -> str | None:
         return ctx.keys.get(self.key_provider) if self.key_provider else None
@@ -282,7 +342,13 @@ class HttpPlugin(Plugin):
         try:
             return resp.json()
         except ValueError as exc:
-            raise HttpError(f"invalid JSON from {url}", status=resp.status_code, url=url) from exc
+            safe_url = sanitize_url(url)
+            ct = resp.headers.get("content-type", "unknown").split(";", 1)[0].strip()
+            raise HttpError(
+                f"invalid JSON (HTTP {resp.status_code}, {ct}) from {safe_url}",
+                status=resp.status_code,
+                url=safe_url,
+            ) from exc
 
 
 # --------------------------------------------------------------------------- binary wrappers
@@ -321,7 +387,7 @@ class BinaryPlugin(Plugin):
         """Run ``<binary> *args`` and stream stdout lines."""
         cmd = [self.path(ctx), *args]
         to = timeout if timeout is not None else ctx.timeout_for(self.name, self.default_timeout)
-        ctx.log.debug("%s: %s", self.name, " ".join(cmd))
+        ctx.log.debug("%s: %s", self.name, redact_cmd(cmd))
         async for line in run_stream(
             cmd,
             timeout=to,

@@ -85,7 +85,7 @@ def normalize_hostname(raw: str | None, *, allow_single_label: bool = False) -> 
     >>> normalize_hostname("1.2.3.4") is None
     True
     """
-    if not raw:
+    if not raw or not isinstance(raw, str):
         return None
     value = raw.strip().strip("﻿")
     if not value:

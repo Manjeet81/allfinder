@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 
 from allfinder.core.context import RunContext
 from allfinder.core.models import Finding, SourceKind, Target
-from allfinder.plugins.base import HttpPlugin
+from allfinder.plugins.base import AuthError, HttpPlugin, RateLimited
 
 API = "https://otx.alienvault.com/api/v1/indicators/domain/{domain}/{section}"
 MAX_URL_PAGES = 50
@@ -48,14 +48,20 @@ class Otx(HttpPlugin):
                 yield f
 
         for page in range(1, MAX_URL_PAGES + 1):
-            data = await self.get_json(
-                ctx,
-                API.format(domain=target.root, section="url_list"),
-                params={"limit": 500, "page": page},
-                headers=headers,
-                key=key,
-                ok=[404],
-            )
+            try:
+                data = await self.get_json(
+                    ctx,
+                    API.format(domain=target.root, section="url_list"),
+                    params={"limit": 500, "page": page},
+                    headers=headers,
+                    key=key,
+                    ok=[404],
+                )
+            except (AuthError, RateLimited) as exc:
+                if seen:
+                    self.log.warning("otx url_list stopped (%s); keeping %d hits", exc, len(seen))
+                    break
+                raise
             if not isinstance(data, dict):
                 break
             urls = data.get("url_list") or []

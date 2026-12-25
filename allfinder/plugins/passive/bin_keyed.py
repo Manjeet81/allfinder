@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
+import yaml
+
+from allfinder.core.config import write_private_text
 from allfinder.core.context import RunContext
-from allfinder.core.models import SourceKind, Target
+from allfinder.core.models import Finding, SourceKind, Target
 from allfinder.plugins.base import SkipPlugin
 from allfinder.plugins.passive.bin_common import LineBinaryPlugin
 
@@ -61,9 +64,18 @@ class GithubSubdomains(LineBinaryPlugin):
             raise SkipPlugin("no API key: github")
         if len(tokens) > 1:
             tf = Path(ctx.tmpdir) / ".github_tokens"
-            tf.write_text("\n".join(tokens) + "\n", encoding="utf-8")
+            write_private_text(tf, "\n".join(tokens) + "\n")
             return ["-d", target.root, "-raw", "-e", "-tf", str(tf)]
         return ["-d", target.root, "-raw", "-e", "-t", tokens[0]]
+
+    async def run(self, ctx: RunContext, target: Target) -> AsyncIterator[Finding]:
+        tf = Path(ctx.tmpdir) / ".github_tokens"
+        try:
+            async for finding in super().run(ctx, target):
+                yield finding
+        finally:
+            if tf.exists():
+                tf.unlink(missing_ok=True)
 
 
 class GitlabSubdomains(LineBinaryPlugin):
@@ -107,7 +119,6 @@ class Haktrails(LineBinaryPlugin):
         if not cfg.is_file():
             key = ctx.keys.get("securitytrails")
             if key:
-                cfg.parent.mkdir(parents=True, exist_ok=True)
-                cfg.write_text(f"securitytrails:\n  key: {key}\n", encoding="utf-8")
+                write_private_text(cfg, yaml.safe_dump({"securitytrails": {"key": key}}))
                 ctx.log.info("haktrails: wrote %s from allfinder keys", cfg)
         return ["subdomains"]

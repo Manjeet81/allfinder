@@ -125,21 +125,37 @@ class Takeover(HttpPlugin):
         sem = asyncio.Semaphore(min(30, max(5, ctx.options.concurrency)))
 
         async def check(sub: Subdomain) -> Finding | None:
-            cname = (sub.cname or "").lower()
-            matches = [fp for fp in fingerprints if any(c in cname for c in _as_list(fp["cname"]))]
+            cname = (sub.cname or "").lower().rstrip(".")
+
+            def _cname_matches(pattern: str) -> bool:
+                pat = pattern.lower().strip().lstrip(".").rstrip(".")
+                if not pat:
+                    return False
+                if "*" in pat:
+                    return False
+                return cname == pat or cname.endswith("." + pat)
+
+            matches = [
+                fp for fp in fingerprints if any(_cname_matches(c) for c in _as_list(fp["cname"]))
+            ]
             if not matches:
                 return None
             service = str(matches[0]["service"])
             vulnerable = False
             evidence = None
+            fetch_error: str | None = None
+            responded = False
             async with sem:
                 for scheme in ("https", "http"):
                     try:
                         resp = await self.get(
                             ctx, f"{scheme}://{sub.hostname}/", ok=list(range(200, 600))
                         )
-                    except HttpError:
+                    except HttpError as exc:
+                        fetch_error = str(exc)[:200]
                         continue
+                    responded = True
+                    fetch_error = None
                     body = resp.text
                     for fp in matches:
                         for marker in _as_list(fp["fingerprint"]):
@@ -151,15 +167,19 @@ class Takeover(HttpPlugin):
                         if vulnerable:
                             break
                     break
+            dangling = sub.dns_status == "inactive" or (
+                not sub.resolved and sub.dns_status not in ("timeout", "error", "unknown")
+            )
             data = {
                 "service": service,
                 "cname": sub.cname,
                 "vulnerable": vulnerable,
                 "evidence": evidence,
-                "dangling": not sub.resolved,
+                "dangling": dangling,
+                "probe_error": fetch_error if not responded else None,
             }
             ctx.store.update_takeover(sub.hostname, data)
-            if vulnerable or not sub.resolved:
+            if vulnerable or dangling:
                 ctx.notice(
                     f"[takeover] {sub.hostname} -> {sub.cname} ({service}) "
                     f"{'VULNERABLE' if vulnerable else 'dangling CNAME'}",

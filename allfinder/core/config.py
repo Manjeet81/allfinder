@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -36,9 +38,9 @@ def default_config_path() -> Path:
 class Limits(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    concurrency: int = 20
-    qps: int = 500
-    timeout_per_source: int = 60
+    concurrency: int = Field(default=20, ge=1)
+    qps: int = Field(default=500, ge=1)
+    timeout_per_source: int = Field(default=60, ge=1)
     max_time: str | None = None
 
 
@@ -47,12 +49,13 @@ class ActiveConfig(BaseModel):
 
     brute: str = "none"  # none | small | medium | large | custom:<path>
     permute: bool = True
-    max_permutations: int = 200_000
-    depth: int = 1
+    max_permutations: int = Field(default=200_000, ge=0)
+    depth: int = Field(default=1, ge=0)
     resolvers: str | None = None
     trusted_resolvers: str | None = None
-    recursion_min_children: int = 3
-    max_new_per_round: int = 50_000
+    recursion_min_children: int = Field(default=3, ge=1)
+    max_recursion_roots: int = Field(default=10, ge=1)
+    max_new_per_round: int = Field(default=50_000, ge=1)
 
 
 class ResultsConfig(BaseModel):
@@ -60,7 +63,7 @@ class ResultsConfig(BaseModel):
 
     keep_wildcards: bool = False
     include_out_of_scope: bool = False
-    min_sources: int = 1
+    min_sources: int = Field(default=1, ge=1)
 
 
 class SourcesConfig(BaseModel):
@@ -75,9 +78,9 @@ class HttpConfig(BaseModel):
 
     proxy: str | None = None
     user_agent: str = f"allfinder/{__version__}"
-    retries: int = 2
-    backoff: float = 1.0  # seconds; doubles per retry
-    timeout: float = 30.0
+    retries: int = Field(default=2, ge=0)
+    backoff: float = Field(default=1.0, ge=0.0)  # seconds; doubles per retry
+    timeout: float = Field(default=30.0, gt=0.0)
     verify_tls: bool = True
 
 
@@ -212,10 +215,31 @@ def example_config_text() -> str:
     return yaml.safe_dump(Config().model_dump(mode="json"), sort_keys=False)
 
 
+def write_private_text(path: Path, text: str) -> None:
+    """Write UTF-8 *text* to *path* with owner-only permissions (0600 on POSIX)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    mode = stat.S_IRUSR | stat.S_IWUSR
+    try:
+        fd = os.open(path, flags, mode)
+    except OSError:
+        path.write_text(text, encoding="utf-8")
+        return
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    if os.name != "nt":
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
 def set_config_value(path: Path, dotted_key: str, raw_value: str) -> dict[str, Any]:
     """``allfinder config set keys.shodan=abc`` -> update YAML file in place."""
+    parts = [p.strip() for p in dotted_key.split(".")]
+    if not parts or any(not p for p in parts):
+        raise ValueError(f"invalid config key: {dotted_key!r}")
     data = _read_yaml(path) if path.is_file() else {}
-    parts = dotted_key.split(".")
     bucket: dict[str, Any] = data
     for part in parts[:-1]:
         nxt = bucket.get(part)
@@ -227,9 +251,7 @@ def set_config_value(path: Path, dotted_key: str, raw_value: str) -> dict[str, A
         bucket[leaf] = _as_key_list(raw_value)
     else:
         bucket[leaf] = _parse_scalar(raw_value)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
-        yaml.safe_dump(data, fh, sort_keys=False)
+    write_private_text(path, yaml.safe_dump(data, sort_keys=False))
     return data
 
 
@@ -315,6 +337,9 @@ class KeyRing:
                 for part in _key_parts(key):
                     if len(part) >= 6:
                         text = text.replace(part, "***")
+                        encoded = quote(part, safe="")
+                        if encoded != part:
+                            text = text.replace(encoded, "***")
         return text
 
     def __repr__(self) -> str:

@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 
 from allfinder.core.context import RunContext
 from allfinder.core.models import Finding, SourceKind, Target
-from allfinder.plugins.base import HttpPlugin
+from allfinder.plugins.base import HttpError, HttpPlugin, RateLimited
 
 API = "https://fofa.info/api/v1/search/all"
 MAX_PAGES = 10
@@ -43,7 +43,11 @@ class Fofa(HttpPlugin):
             if not isinstance(data, dict):
                 break
             if data.get("error"):
-                raise RuntimeError(str(data.get("errmsg") or "fofa error"))
+                msg = str(data.get("errmsg") or "fofa error")
+                low = msg.lower()
+                if "rate" in low or "limit" in low or "quota" in low:
+                    raise RateLimited(msg, status=429, url=API)
+                raise HttpError(msg, status=400, url=API)
             results = data.get("results") or []
             for row in results:
                 if isinstance(row, (list, tuple)) and row:

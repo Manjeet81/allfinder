@@ -19,7 +19,7 @@ from allfinder.core.dns.wildcard import WildcardDetector
 from allfinder.core.models import Resolution, SourceStats, SourceStatus, utcnow
 from allfinder.core.runner import get_book
 from allfinder.core.wordlists import load_resolvers, path_for
-from allfinder.utils.subprocess import run_capture
+from allfinder.utils.subprocess import BinaryError, ProcResult, run_capture
 
 log = logging.getLogger("allfinder.resolve")
 
@@ -113,7 +113,10 @@ async def _resolve_external(
             str(out_file),
             str(in_file),
         ]
-    await run_capture(cmd, timeout=timeout, check=False, cwd=tmp)
+    proc_res = ProcResult()
+    _, proc_res = await run_capture(cmd, timeout=timeout, check=False, cwd=tmp)
+    if proc_res.returncode not in (0, None):
+        raise BinaryError(cmd, proc_res.returncode, proc_res.stderr_text)
     if not out_file.is_file():
         return {}
     with out_file.open("r", encoding="utf-8", errors="replace") as fh:
@@ -207,6 +210,10 @@ async def resolve_hosts(
             res = await pool.resolve_trusted(h)
             if res.resolved:
                 confirmed += 1
+            elif res.error:
+                # preserve resolver timeout/error instead of misclassifying as negative
+                results[h] = res
+                ctx.store.update_resolution(res)
             else:
                 results[h] = Resolution(h, error="not confirmed by trusted resolvers")
                 ctx.store.update_resolution(results[h])
@@ -244,7 +251,8 @@ async def resolve_stage(ctx: RunContext) -> None:
             total += len(hosts)
             ctx.log.info("resolving %d hosts under %s", len(hosts), root)
             await resolve_hosts(ctx, hosts, root=root, stats=stats)
-        stats.found = max(stats.found, total)
+        if not ctx.cancelled:
+            stats.found = max(stats.found, total)
         stats.status = SourceStatus.DONE
         pool = ctx.resolver_pool
         if pool is not None and pool.stats.bad_resolvers:

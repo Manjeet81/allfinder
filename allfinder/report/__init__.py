@@ -20,10 +20,12 @@ def write_all_reports(
     stats: list[SourceStats],
     run: RunInfo,
     counts: dict[str, int],
+    full: bool = False,
 ) -> dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    files = write_txt_reports(out_dir, subs, related)
-    files.update(write_json_reports(out_dir, subs, stats, run, counts, related))
-    files["results.csv"] = write_csv_report(out_dir, subs)
-    files["sources.txt"] = write_sources_txt(out_dir, stats)
+    files = write_txt_reports(out_dir, subs, related, full=full)
+    files.update(write_json_reports(out_dir, subs, stats, run, counts, related, full=full))
+    if full:
+        files["results.csv"] = write_csv_report(out_dir, subs)
+        files["sources.txt"] = write_sources_txt(out_dir, stats)
     return files

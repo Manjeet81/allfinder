@@ -24,12 +24,14 @@ class CrtSh(HttpPlugin):
 
     async def run(self, ctx: RunContext, target: Target) -> AsyncIterator[Finding]:
         seen: set[str] = set()
+        req_timeout = min(120.0, ctx.timeout_for(self.name, self.default_timeout))
         for query in (f"%.{target.root}", target.root):
             data = await self.get_json(
                 ctx,
                 API,
                 params={"q": query, "output": "json"},
                 ok=[404],
+                timeout=req_timeout,
             )
             if not isinstance(data, list):
                 continue

@@ -28,13 +28,23 @@ out/
 *.db
 *.sqlite
 *.sqlite3
+*.db-*
+*.sqlite-*
+*.sqlite3-*
 run.log
+run.log.*
 
 # local config / secrets (never commit API keys)
 .allfinder/
 config.yaml
 config.local.yaml
 *.local.yaml
+config.yml
+*.local.yml
+.env
+.env.*
+!.env.example
+!.env.sample
 
 # downloaded data (resolvers / wordlists are fetched by `allfinder update`)
 allfinder/data/resolvers*.txt

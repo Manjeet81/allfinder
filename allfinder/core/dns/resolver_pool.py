@@ -40,6 +40,21 @@ E_CONNREFUSED = 11
 E_TIMEOUT = 12
 _FINAL_NEGATIVE = {E_NODATA, E_NOTFOUND}
 _RETRYABLE = {E_SERVFAIL, E_REFUSED, E_BADRESP, E_CONNREFUSED, E_TIMEOUT}
+_CODE_NAMES = {
+    E_SERVFAIL: "SERVFAIL",
+    E_REFUSED: "REFUSED",
+    E_BADRESP: "BADRESP",
+    E_CONNREFUSED: "CONNREFUSED",
+    E_TIMEOUT: "TIMEOUT",
+}
+
+
+class DnsQueryError(RuntimeError):
+    """Non-timeout DNS failure (SERVFAIL, REFUSED, BADRESP, CONNREFUSED)."""
+
+    def __init__(self, message: str, *, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 _TYPE_A, _TYPE_NS, _TYPE_CNAME, _TYPE_PTR, _TYPE_MX, _TYPE_TXT, _TYPE_AAAA, _TYPE_SRV = (
     1,
@@ -135,11 +150,19 @@ class ResolverPool:
             self.stats.bad_resolvers.add(ip)
             log.debug("resolver %s disabled after repeated failures", ip)
 
-    def close(self) -> None:
-        for ch in self._channels.values():
-            with contextlib.suppress(Exception):
-                ch.cancel()
+    async def close(self) -> None:
+        channels = list(self._channels.values())
         self._channels.clear()
+        for ch in channels:
+            aclose = getattr(ch, "close", None)
+            if callable(aclose):
+                with contextlib.suppress(Exception):
+                    res = aclose()
+                    if asyncio.iscoroutine(res):
+                        await res
+            else:
+                with contextlib.suppress(Exception):
+                    ch.cancel()
 
     # ------------------------------------------------------------------ queries
     async def query_raw(
@@ -147,7 +170,8 @@ class ResolverPool:
     ) -> list[tuple[int, str, str]]:
         """Return ``[(rtype, owner, data), ...]`` for *name*; ``[]`` on NXDOMAIN/NODATA.
 
-        Raises ``TimeoutError`` after all retries failed with retryable errors.
+        Raises ``TimeoutError`` on timeout or :class:`DnsQueryError` on other
+        resolver failures after all retries are exhausted.
         """
         last_code = E_TIMEOUT
         for attempt in range(self.retries + 1):
@@ -171,6 +195,7 @@ class ResolverPool:
                 except (asyncio.CancelledError, KeyboardInterrupt):
                     raise
                 except Exception as exc:  # pragma: no cover - c-ares oddities
+                    last_code = E_BADRESP
                     log.debug("query %s %s via %s failed: %s", name, qtype, ip, exc)
                     self._mark_failure(ip)
                     continue
@@ -180,20 +205,27 @@ class ResolverPool:
                 if data:
                     out.append((int(rec.type), str(rec.name).lower(), data))
             return out
-        raise TimeoutError(f"{name}/{qtype}: resolvers failed (last code {last_code})")
+        label = _CODE_NAMES.get(last_code, f"code {last_code}")
+        if last_code == E_TIMEOUT:
+            raise TimeoutError(f"{name}/{qtype}: timed out ({label})")
+        raise DnsQueryError(f"{name}/{qtype}: resolver error ({label})", code=last_code)
 
     async def resolve(self, host: str) -> Resolution:
         """A (+ CNAME chain) and, when nothing came back, AAAA.  Never raises."""
         res = Resolution(host)
         try:
             records = await self.query_raw(host, "A")
-        except TimeoutError as exc:
+        except (TimeoutError, DnsQueryError) as exc:
             res.error = str(exc)
             return res
         _apply(res, records)
         if (self.ipv6 or not res.resolved) and not res.error:
-            with contextlib.suppress(TimeoutError):
+            try:
                 _apply(res, await self.query_raw(host, "AAAA"))
+            except (TimeoutError, DnsQueryError) as exc:
+                # only record the AAAA failure when A returned nothing either
+                if not res.resolved:
+                    res.error = str(exc)
         if res.resolved:
             self.stats.resolved += 1
         return res
@@ -203,7 +235,7 @@ class ResolverPool:
         res = Resolution(host)
         try:
             _apply(res, await self.query_raw(host, "A", trusted=True))
-        except TimeoutError as exc:
+        except (TimeoutError, DnsQueryError) as exc:
             res.error = str(exc)
         return res
 
@@ -211,7 +243,7 @@ class ResolverPool:
         """Record data strings for *host*/*qtype* (NS, MX, TXT, SRV, PTR, ...)."""
         try:
             return [data for _, _, data in await self.query_raw(host, qtype)]
-        except TimeoutError:
+        except (TimeoutError, DnsQueryError):
             return []
 
     async def resolve_many(
@@ -227,7 +259,12 @@ class ResolverPool:
         async def one(h: str) -> None:
             if cancel is not None and cancel.is_set():
                 return
-            res = await self.resolve(h)
+            try:
+                res = await self.resolve(h)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # isolate unexpected per-host errors
+                res = Resolution(h, error=f"ProcessingError: {type(exc).__name__}: {exc}")
             out[h] = res
             if on_result is not None:
                 r = on_result(res)
@@ -242,25 +279,26 @@ class ResolverPool:
 
 def _record_data(rec: object) -> str:
     data = getattr(rec, "data", None)
-    for attr in ("addr", "cname", "nsdname", "ptrdname", "exchange", "host", "target"):
+    if data is None:
+        return ""
+    # pycares 5.x uses PTRRecordData.dname, SOARecordData.mname, TXTRecordData.data;
+    # older pycares uses ptrdname, txt, strings.
+    for attr in ("addr", "cname", "nsdname", "dname", "ptrdname", "exchange", "target", "host", "mname"):
         v = getattr(data, attr, None)
         if v:
             return str(v)
-    txt = getattr(data, "txt", None)
-    if txt is not None:
-        if isinstance(txt, bytes):
-            return txt.decode("utf-8", "replace")
-        if isinstance(txt, list | tuple):
+    for attr in ("data", "txt", "strings"):
+        raw = getattr(data, attr, None)
+        if raw is None:
+            continue
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", "replace")
+        if isinstance(raw, (list, tuple)):
             return "".join(
-                t.decode("utf-8", "replace") if isinstance(t, bytes) else str(t) for t in txt
+                t.decode("utf-8", "replace") if isinstance(t, bytes) else str(t) for t in raw
             )
-        return str(txt)
-    strings = getattr(data, "strings", None)
-    if strings is not None:
-        return "".join(
-            s.decode("utf-8", "replace") if isinstance(s, bytes) else str(s) for s in strings
-        )
-    return str(data) if data is not None else ""
+        return str(raw)
+    return str(data)
 
 
 def _apply(res: Resolution, records: list[tuple[int, str, str]]) -> None:
@@ -305,8 +343,15 @@ async def validate_resolvers(
             except Exception:
                 return
             finally:
-                with contextlib.suppress(Exception):
-                    ch.cancel()
+                aclose = getattr(ch, "close", None)
+                if callable(aclose):
+                    with contextlib.suppress(Exception):
+                        res = aclose()
+                        if asyncio.iscoroutine(res):
+                            await res
+                else:
+                    with contextlib.suppress(Exception):
+                        ch.cancel()
 
     await asyncio.gather(*(check(ip) for ip in dict.fromkeys(candidates)))
     return good

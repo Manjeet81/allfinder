@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 
 from allfinder.core.context import RunContext
 from allfinder.core.models import Finding, SourceKind, Target
-from allfinder.plugins.base import HttpPlugin
+from allfinder.plugins.base import HttpError, HttpPlugin, RateLimited
 from allfinder.utils.text import dig
 
 
@@ -151,7 +151,11 @@ class C99(HttpPlugin):
         if not isinstance(data, dict):
             return
         if data.get("success") is False:
-            raise RuntimeError(str(data.get("error") or "c99 error"))
+            msg = str(data.get("error") or "c99 error")
+            low = msg.lower()
+            if "rate" in low or "limit" in low or "quota" in low:
+                raise RateLimited(msg, status=429, url="https://api.c99.nl/subdomainfinder")
+            raise HttpError(msg, status=400, url="https://api.c99.nl/subdomainfinder")
         for item in data.get("subdomains") or []:
             if isinstance(item, dict):
                 ip = item.get("ip")
@@ -182,7 +186,11 @@ class ThreatBook(HttpPlugin):
             params={"resource": target.root},
         )
         if isinstance(data, dict) and data.get("response_code") not in (0, None):
-            raise RuntimeError(str(data.get("verbose_msg") or "threatbook error"))
+            msg = str(data.get("verbose_msg") or "threatbook error")
+            low = msg.lower()
+            if "rate" in low or "limit" in low or "quota" in low:
+                raise RateLimited(msg, status=429, url="https://api.threatbook.cn/v3/domain/sub_domains")
+            raise HttpError(msg, status=400, url="https://api.threatbook.cn/v3/domain/sub_domains")
         subs = dig(data, "data", "sub_domains", "data", default=[]) or []
         for f in self.findings_from_values([s for s in subs if isinstance(s, str)], target):
             yield f

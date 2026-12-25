@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 from allfinder.core.context import RunContext
 from allfinder.core.models import Finding, SourceKind, Target
-from allfinder.plugins.base import HttpPlugin
+from allfinder.plugins.base import HttpError, HttpPlugin, RateLimited
 
 API = "https://api.hunter.how/search"
 MAX_PAGES = 20
@@ -45,7 +45,11 @@ class HunterHow(HttpPlugin):
             if not isinstance(data, dict):
                 break
             if data.get("code") not in (200, "200", None):
-                raise RuntimeError(str(data.get("message") or f"hunter error {data.get('code')}"))
+                msg = str(data.get("message") or f"hunter error {data.get('code')}")
+                low = msg.lower()
+                if "rate" in low or "limit" in low or "quota" in low:
+                    raise RateLimited(msg, status=429, url=API)
+                raise HttpError(msg, status=400, url=API)
             lst = (data.get("data") or {}).get("list") or []
             for item in lst:
                 if not isinstance(item, dict):

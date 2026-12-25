@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 
 from allfinder.core.context import RunContext
-from allfinder.core.http import HttpError
+from allfinder.core.http import AuthError, HttpError, RateLimited
 from allfinder.core.models import Finding, SourceStats, SourceStatus, Target, utcnow
 from allfinder.plugins.base import Plugin, SkipPlugin
 
@@ -24,9 +24,28 @@ _STATUS_RANK = {
     SourceStatus.SKIPPED: 1,
     SourceStatus.DONE: 2,
     SourceStatus.RUNNING: 3,
-    SourceStatus.TIMEOUT: 4,
-    SourceStatus.ERROR: 5,
+    SourceStatus.RATE_LIMITED: 4,
+    SourceStatus.TIMEOUT: 5,
+    SourceStatus.ERROR: 6,
 }
+
+
+def _merged_span(intervals: list[tuple[float, float]]) -> float:
+    """Compute non-overlapping wall-clock duration from ``(start, end)`` pairs."""
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals)
+    cur_s, cur_e = ordered[0]
+    total = 0.0
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += max(0.0, cur_e - cur_s)
+            cur_s, cur_e = s, e
+    total += max(0.0, cur_e - cur_s)
+    return total
 
 
 class StatsBook:
@@ -36,6 +55,7 @@ class StatsBook:
         self.ctx = ctx
         self._totals: dict[str, SourceStats] = {}
         self._live: dict[str, SourceStats] = {}
+        self._intervals: dict[str, list[tuple[float, float]]] = {}
 
     def begin(self, stats: SourceStats) -> None:
         """Called when a plugin starts (or is skipped) for one target."""
@@ -45,23 +65,46 @@ class StatsBook:
     def progress(self, stats: SourceStats) -> None:
         self._emit(stats.source)
 
-    def finish(self, stats: SourceStats) -> None:
+    def finish(self, stats: SourceStats, *, span: tuple[float, float] | None = None) -> None:
         self._live.pop(stats.source, None)
+        if span is not None and span[1] >= span[0]:
+            self._intervals.setdefault(stats.source, []).append(span)
         total = self._totals.get(stats.source)
         if total is None:
             total = replace(stats)
+            total.attempts = 1
+            total.error_count = 1 if stats.status is SourceStatus.ERROR else 0
+            total.timeout_count = 1 if stats.status is SourceStatus.TIMEOUT else 0
+            total.rate_limited_count = 1 if stats.status is SourceStatus.RATE_LIMITED else 0
+            if span is not None:
+                total.duration = _merged_span(self._intervals[stats.source])
             self._totals[stats.source] = total
         else:
             total.found += stats.found
             total.unique += stats.unique
-            total.duration += stats.duration
-            if (
-                _STATUS_RANK[stats.status] > _STATUS_RANK[total.status]
-                or total.status == SourceStatus.SKIPPED
-            ):
+            total.attempts += 1
+            if stats.status is SourceStatus.ERROR:
+                total.error_count += 1
+            elif stats.status is SourceStatus.TIMEOUT:
+                total.timeout_count += 1
+            elif stats.status is SourceStatus.RATE_LIMITED:
+                total.rate_limited_count += 1
+            if span is not None:
+                total.duration = _merged_span(self._intervals[stats.source])
+            else:
+                total.duration += stats.duration
+            prev_status = total.status
+            if _STATUS_RANK[stats.status] > _STATUS_RANK[prev_status]:
                 total.status = stats.status
-            if stats.error:
-                total.error = stats.error if not total.error else total.error
+                total.error = stats.error
+            elif stats.status == prev_status and stats.error and not total.error:
+                total.error = stats.error
+            if prev_status is SourceStatus.SKIPPED and total.status is SourceStatus.DONE:
+                total.error = None
+            if total.started_at is None or (
+                stats.started_at is not None and stats.started_at < total.started_at
+            ):
+                total.started_at = stats.started_at
             total.finished_at = stats.finished_at
         self.ctx.store.save_stats(total)
         self._emit(stats.source)
@@ -79,7 +122,7 @@ class StatsBook:
         merged = replace(total)
         merged.found += live.found
         merged.unique += live.unique
-        merged.duration += live.duration
+        merged.duration = max(total.duration, live.duration)
         merged.status = live.status
         return merged
 
@@ -92,7 +135,11 @@ class StatsBook:
         return [self._merged(n) for n in sorted(names)]
 
     def errors(self) -> list[SourceStats]:
-        return [s for s in self.all() if s.status in (SourceStatus.ERROR, SourceStatus.TIMEOUT)]
+        return [
+            s
+            for s in self.all()
+            if s.status in (SourceStatus.ERROR, SourceStatus.TIMEOUT, SourceStatus.RATE_LIMITED)
+        ]
 
 
 def get_book(ctx: RunContext) -> StatsBook:
@@ -100,6 +147,14 @@ def get_book(ctx: RunContext) -> StatsBook:
     if book is None:
         book = ctx.extras["stats_book"] = StatsBook(ctx)
     return book
+
+
+def recursion_blocked(ctx: RunContext) -> dict[str, str]:
+    """Sources that should not be re-run on recursion sub-roots this run."""
+    blocked = ctx.extras.get("recursion_blocked")
+    if blocked is None:
+        blocked = ctx.extras["recursion_blocked"] = {}
+    return blocked
 
 
 def ingest(ctx: RunContext, finding: Finding, target: Target) -> bool:
@@ -143,9 +198,11 @@ async def run_plugin(
         stats.status = SourceStatus.RUNNING
         stats.started_at = utcnow()
         t0 = time.monotonic()
+        t_end = t0
         book.begin(stats)
         timeout = ctx.timeout_for(plugin.name, plugin.default_timeout)
         last_emit = t0
+        blocked = recursion_blocked(ctx)
         try:
             async with asyncio.timeout(timeout):
                 async for finding in plugin.run(ctx, target):
@@ -162,25 +219,46 @@ async def run_plugin(
             stats.status = SourceStatus.DONE
         except SkipPlugin as exc:
             stats.status = SourceStatus.SKIPPED
-            stats.error = str(exc)
+            stats.error = ctx.redact(str(exc))[:300]
+            blocked.setdefault(plugin.name, stats.error)
         except TimeoutError:
             stats.status = SourceStatus.TIMEOUT
             stats.error = f"timed out after {int(timeout)}s"
+        except RateLimited as exc:
+            stats.status = SourceStatus.RATE_LIMITED
+            stats.error = ctx.redact(str(exc))[:300]
+            blocked.setdefault(plugin.name, "rate limited")
+        except AuthError as exc:
+            key_provider = getattr(plugin, "key_provider", None)
+            has_key = bool(key_provider and ctx.keys.has(key_provider))
+            keyless = not (plugin.requires or {}).get("api_keys") and not has_key
+            if keyless:
+                stats.status = SourceStatus.SKIPPED
+                stats.error = f"blocked (HTTP {exc.status})"
+                blocked.setdefault(plugin.name, stats.error)
+            else:
+                stats.status = SourceStatus.ERROR
+                stats.error = ctx.redact(f"{type(exc).__name__}: {exc}")[:300]
+                blocked.setdefault(plugin.name, "auth error")
         except HttpError as exc:
             # a third-party service that is unreachable or refuses anonymous clients is
             # "unavailable", not a failure of this run
-            keyless = not (plugin.requires or {}).get("api_keys")
+            key_provider = getattr(plugin, "key_provider", None)
+            has_key = bool(key_provider and ctx.keys.has(key_provider))
+            keyless = not (plugin.requires or {}).get("api_keys") and not has_key
             if exc.status is None:
                 stats.status = SourceStatus.SKIPPED
                 stats.error = ctx.redact(f"unreachable: {exc}")[:200]
+                blocked.setdefault(plugin.name, stats.error)
             elif exc.status in (401, 403) and keyless:
                 stats.status = SourceStatus.SKIPPED
                 stats.error = f"blocked (HTTP {exc.status})"
+                blocked.setdefault(plugin.name, stats.error)
             else:
                 stats.status = SourceStatus.ERROR
                 stats.error = ctx.redact(f"{type(exc).__name__}: {exc}")[:300]
         except asyncio.CancelledError:
-            stats.status = SourceStatus.ERROR
+            stats.status = SourceStatus.SKIPPED
             stats.error = "cancelled"
             raise
         except Exception as exc:  # noqa: BLE001 - every error is captured per source
@@ -188,9 +266,10 @@ async def run_plugin(
             stats.error = ctx.redact(f"{type(exc).__name__}: {exc}")[:300]
             log.debug("plugin %s failed", plugin.name, exc_info=True)
         finally:
-            stats.duration = time.monotonic() - t0
+            t_end = time.monotonic()
+            stats.duration = t_end - t0
             stats.finished_at = utcnow()
-            book.finish(stats)
+            book.finish(stats, span=(t0, t_end))
     return stats
 
 

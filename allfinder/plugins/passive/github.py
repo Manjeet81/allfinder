@@ -70,7 +70,10 @@ class GrepApp(HttpPlugin):
             )
             if not isinstance(data, dict):
                 break
-            hits = (data.get("hits") or {}).get("hits") or []
+            hits_obj = data.get("hits")
+            hits = hits_obj.get("hits") if isinstance(hits_obj, dict) else []
+            if not isinstance(hits, list):
+                break
             text = html.unescape(_TAG_RE.sub("", " ".join(iter_strings(hits))))
             for f in self.findings_from_text(text, target):
                 if f.hostname not in seen:

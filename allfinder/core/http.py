@@ -8,7 +8,7 @@ import random
 import time
 from collections.abc import Iterable
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -18,6 +18,43 @@ log = logging.getLogger("allfinder.http")
 
 RETRY_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
 MAX_RETRY_AFTER = 30.0
+_SECRET_PARAMS = frozenset(
+    {
+        "key",
+        "apikey",
+        "api_key",
+        "api-key",
+        "token",
+        "access_token",
+        "auth",
+        "secret",
+        "password",
+        "sig",
+        "signature",
+    }
+)
+
+
+def sanitize_url(url: str) -> str:
+    """Redact sensitive query parameter values from *url* for safe diagnostics."""
+    try:
+        parts = urlsplit(url)
+        if not parts.query:
+            return url
+        q = parse_qsl(parts.query, keep_blank_values=True)
+        changed = False
+        cleaned: list[tuple[str, str]] = []
+        for k, v in q:
+            if k.lower() in _SECRET_PARAMS and v:
+                cleaned.append((k, "***"))
+                changed = True
+            else:
+                cleaned.append((k, v))
+        if not changed:
+            return url
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(cleaned), parts.fragment))
+    except ValueError:
+        return url
 
 
 class HttpError(Exception):
@@ -133,6 +170,7 @@ async def fetch(
     401/403 raise :class:`AuthError`, other >= 400 raise :class:`HttpError`.
     """
     ok_set = set(ok or ())
+    safe_url = sanitize_url(url)
     attempt = 0
     last_exc: Exception | None = None
     while True:
@@ -143,7 +181,8 @@ async def fetch(
         except httpx.TransportError as exc:
             last_exc = exc
             if attempt >= retries:
-                raise HttpError(f"{type(exc).__name__}: {exc}", url=url) from exc
+                detail = str(exc).strip() or "no details"
+                raise HttpError(f"{type(exc).__name__}: {detail}", url=safe_url) from exc
             await asyncio.sleep(_sleep_for(attempt, backoff))
             attempt += 1
             continue
@@ -153,19 +192,20 @@ async def fetch(
             return resp
         if status in RETRY_STATUSES and attempt < retries:
             delay = _retry_after(resp) or _sleep_for(attempt, backoff)
-            log.debug("%s %s -> %s, retrying in %.1fs", method, url, status, delay)
+            log.debug("%s %s -> %s, retrying in %.1fs", method, safe_url, status, delay)
             await resp.aclose()
             await asyncio.sleep(delay)
             attempt += 1
             continue
         body = resp.text[:200].replace("\n", " ") if resp.content else ""
-        msg = f"HTTP {status} for {url}" + (f": {body}" if body else "")
+        await resp.aclose()
+        msg = f"HTTP {status} for {safe_url}" + (f": {body}" if body else "")
         if status == 429:
-            raise RateLimited(msg, status=status, url=url)
+            raise RateLimited(msg, status=status, url=safe_url)
         if status in (401, 403):
-            raise AuthError(msg, status=status, url=url)
-        raise HttpError(msg, status=status, url=url)
-    raise HttpError(str(last_exc), url=url)  # pragma: no cover - unreachable
+            raise AuthError(msg, status=status, url=safe_url)
+        raise HttpError(msg, status=status, url=safe_url)
+    raise HttpError(str(last_exc), url=safe_url)  # pragma: no cover - unreachable
 
 
 def _sleep_for(attempt: int, backoff: float) -> float:
@@ -177,6 +217,9 @@ async def get_json(client: httpx.AsyncClient, url: str, **kwargs: Any) -> Any:
     try:
         return resp.json()
     except ValueError as exc:
+        ct = resp.headers.get("content-type", "unknown").split(";", 1)[0].strip()
         raise HttpError(
-            f"invalid JSON from {url}: {exc}", status=resp.status_code, url=url
+            f"invalid JSON (HTTP {resp.status_code}, {ct}) from {sanitize_url(url)}: {exc}",
+            status=resp.status_code,
+            url=sanitize_url(url),
         ) from exc
